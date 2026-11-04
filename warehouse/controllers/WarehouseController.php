@@ -906,7 +906,7 @@ class WarehouseController {
                     $poiData = $poiStmt->fetch();
                     if ($poiData) {
                         $remaining = intval($poiData['quantity']) - intval($poiData['delivered_quantity']);
-                        if ($requestedQty > $remaining) {
+                        if ($requestedQty > $remaining && !$isOverShipment) {
                             $_SESSION['error'] = "Delivery blocked: Requested quantity ({$requestedQty}) exceeds open PO balance ({$remaining}) for PO item #{$poiId}.";
                             header('Location: ?controller=warehouse&action=deliveries');
                             exit;
@@ -975,12 +975,12 @@ class WarehouseController {
                 $poDel = $this->warehouseModel->getPurchaseOrderById($po_id);
                 $deliveryLabel = $poDel['customer_po_number'] ?? $poDel['po_number'] ?? 'PO #' . $po_id;
             }
-            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', 'Created delivery records for ' . $deliveryLabel . ($dr_number ? ' with DR ' . $dr_number : ''), null, ['lot_ids' => $_POST['lot_ids'] ?? []], 'delivery', null);
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', 'Created delivery records for ' . $deliveryLabel . ($dr_number ? ' with DR ' . $dr_number : '') . ($isOverShipment ? ' (over shipment)' : ''), null, ['lot_ids' => $_POST['lot_ids'] ?? []], 'delivery', null);
 
             NotificationHelper::deliveryCreated($deliveryLabel, $dr_number, $totalQty, $_SESSION['user_id']);
             NotificationHelper::siNumberNeeded($deliveryId, $deliveryLabel, $_SESSION['user_id']);
 
-            $_SESSION['success'] = "Delivery recorded successfully for DR {$dr_number}.";
+            $_SESSION['success'] = "Delivery recorded successfully for DR {$dr_number}." . ($isOverShipment ? ' (over shipment)' : '');
             header('Location: ?controller=warehouse&action=deliveries');
             exit;
         } catch (\Exception $e) {

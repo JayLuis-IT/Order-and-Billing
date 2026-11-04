@@ -48,7 +48,6 @@
                     <th class="sortable" data-sort="new">New Lot Qty <i class="bi bi-chevron-expand"></i></th>
                     <th class="sortable" data-sort="shift">Shift <i class="bi bi-chevron-expand"></i></th>
                     <th class="sortable" data-sort="status">Status <i class="bi bi-chevron-expand"></i></th>
-                    <th class="sortable" data-sort="totalpo">Total PO Qty <i class="bi bi-chevron-expand"></i></th>
                     <th class="sortable" data-sort="user">Updated By <i class="bi bi-chevron-expand"></i></th>
                     <th class="action-col">Report</th>
                 </tr>
@@ -87,9 +86,6 @@
                         <?php else: ?>
                             <span class="text-muted">-</span>
                         <?php endif; ?>
-                        <?php if (!empty($h['date_edited']) && !empty($h['old_lot_number'])): ?>
-                            <br><small class="text-muted">(old: <?= htmlspecialchars($h['old_lot_number']) ?>)</small>
-                        <?php endif; ?>
                     </td>
                     <td>
                         <?= intval($h['computed_prev_lot_qty'] ?? $h['previous_quantity'] ?? 0) ?>
@@ -98,9 +94,6 @@
                         <span class="text-success">+<?= $h['added_quantity'] ?></span>
                         <?php if (!empty($h['pcs_per_case'])): ?>
                             <br><small class="text-muted" title="PCS per Case">/ <?= htmlspecialchars($h['pcs_per_case']) ?> cs</small>
-                        <?php endif; ?>
-                        <?php if (!empty($h['date_edited']) && $h['old_added_quantity'] !== null): ?>
-                            <br><small class="text-muted">(old: +<?= $h['old_added_quantity'] ?>)</small>
                         <?php endif; ?>
                     </td>
                     <td><strong><?= intval($h['computed_new_lot_qty'] ?? $h['new_quantity'] ?? 0) ?></strong></td>
@@ -124,7 +117,6 @@
                             <span class="text-muted">-</span>
                         <?php endif; ?>
                     </td>
-                    <td><?= $h['computed_po_qty'] ?? 0 ?></td>
                     <td><?= htmlspecialchars($h['full_name'] ?? '-') ?></td>
                     <td class="action-col">
                         <?php
@@ -157,7 +149,7 @@
                 </tr>
                 <?php endforeach; ?>
                 <?php if (empty($history)): ?>
-                <tr><td colspan="14" class="text-center text-muted py-4">No production history yet</td></tr>
+                <tr><td colspan="13" class="text-center text-muted py-4">No production history yet</td></tr>
                 <?php endif; ?>
             </tbody>
         </table>

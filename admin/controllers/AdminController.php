@@ -554,6 +554,8 @@ public function delivered() {
     $data['allDeliveredBy'] = $allDeliveredBy;
     $data['reportedCount'] = $this->warehouseModel->getReportedRemarksCount();
     $data['deliveryReportsCount'] = $this->warehouseModel->getDeliveryReportsCount();
+    $data['poEditOptions'] = $this->warehouseModel->getPurchaseOrders();
+    $data['itemEditOptions'] = $this->itemModel->getActiveItems();
     $data['page_title'] = 'Deliveries';
     $this->render('delivered', $data);
 }
@@ -618,6 +620,10 @@ public function updateDelivery() {
         $deliveryId = $_POST['delivery_id'] ?? null;
         $drNumber = trim($_POST['dr_number'] ?? '');
         $deliveryDate = $_POST['delivery_date'] ?? '';
+        $poId = intval($_POST['po_id'] ?? 0);
+        $plateNumber = trim($_POST['plate_number'] ?? '');
+        $vehicleType = trim($_POST['vehicle_type'] ?? '');
+        $logisticProvider = trim($_POST['logistic_provider'] ?? '');
         $lotChangesJson = $_POST['lot_changes'] ?? '[]';
 
         if (!$deliveryId) {
@@ -628,18 +634,33 @@ public function updateDelivery() {
 
         $lotChanges = json_decode($lotChangesJson, true);
         if (!is_array($lotChanges)) $lotChanges = [];
+        $itemChangesJson = $_POST['item_changes'] ?? '[]';
+        $itemChanges = json_decode($itemChangesJson, true);
+        if (!is_array($itemChanges)) $itemChanges = [];
 
         $result = $this->warehouseModel->updateDelivery($deliveryId, [
             'dr_number' => $drNumber,
             'delivery_date' => $deliveryDate,
-            'lot_changes' => $lotChanges
+            'po_id' => $poId,
+            'plate_number' => $plateNumber,
+            'vehicle_type' => $vehicleType,
+            'logistic_provider' => $logisticProvider,
+            'lot_changes' => $lotChanges,
+            'item_changes' => $itemChanges
         ]);
 
         if (is_array($result) && isset($result['success']) && !$result['success']) {
             http_response_code(400);
             echo json_encode(['error' => $result['error']]);
         } else {
-            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'admin', 'Updated delivery #' . $deliveryId, null, ['dr_number' => $drNumber, 'delivery_date' => $deliveryDate], 'delivery', $deliveryId);
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'admin', 'Updated delivery #' . $deliveryId, null, [
+                'dr_number' => $drNumber,
+                'delivery_date' => $deliveryDate,
+                'po_id' => $poId,
+                'plate_number' => $plateNumber,
+                'vehicle_type' => $vehicleType,
+                'logistic_provider' => $logisticProvider
+            ], 'delivery', $deliveryId);
             echo json_encode(['success' => true]);
         }
     } catch (\Exception $e) {
@@ -650,7 +671,51 @@ public function updateDelivery() {
     exit;
 }
 
-public function resolveDeliveryReport() {
+    public function getItemsForDeliveryEdit() {
+        header('Content-Type: application/json');
+        try {
+            $poId = !empty($_GET['po_id']) ? intval($_GET['po_id']) : 0;
+            if (!$poId) {
+                echo json_encode([]);
+                exit;
+            }
+            $pois = $this->warehouseModel->getPurchaseOrderItems($poId);
+            $items = [];
+            foreach ($pois as $poi) {
+                $items[] = [
+                    'item_id' => intval($poi['item_id']),
+                    'item_code' => $poi['item_code'],
+                    'item_description' => $poi['item_description'],
+                ];
+            }
+            echo json_encode($items);
+        } catch (\Exception $e) {
+            error_log('getItemsForDeliveryEdit error: ' . $e->getMessage());
+            http_response_code(500);
+            echo json_encode(['error' => 'Failed to load PO items']);
+        }
+        exit;
+    }
+
+    public function getLotChoicesForDeliveryEdit() {
+        header('Content-Type: application/json');
+        try {
+            $itemId = !empty($_GET['item_id']) ? intval($_GET['item_id']) : 0;
+            $deliveryId = !empty($_GET['delivery_id']) ? intval($_GET['delivery_id']) : 0;
+            if (!$itemId) {
+                echo json_encode([]);
+                exit;
+            }
+            echo json_encode($this->warehouseModel->getLotChoicesForDeliveryEdit($itemId, $deliveryId));
+        } catch (\Exception $e) {
+            error_log('getLotChoicesForDeliveryEdit error: ' . $e->getMessage());
+            http_response_code(500);
+            echo json_encode(['error' => 'Failed to load lots']);
+        }
+        exit;
+    }
+
+    public function resolveDeliveryReport() {
     header('Content-Type: application/json');
     try {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -769,6 +834,7 @@ public function productionHistory() {
     $data['allPos'] = $allPos;
     $data['reportsCount'] = $reportsCount;
     $data['deliveryReportsCount'] = $this->warehouseModel->getDeliveryReportsCount();
+    $data['itemList'] = $this->itemModel->getActiveItems();
     $data['page_title'] = 'Production History';
     $this->render('production_history/index', $data);
 }
@@ -784,32 +850,31 @@ public function editHistoryRecord() {
         $history_id = $_POST['history_id'] ?? null;
         $new_added_quantity = intval($_POST['new_added_quantity'] ?? 0);
         $new_lot = trim($_POST['new_lot_number'] ?? '');
+        $new_item_id = intval($_POST['new_item_id'] ?? 0) ?: null;
         if (!$history_id || $new_added_quantity <= 0 || empty($new_lot)) {
             http_response_code(400);
             echo json_encode(['error' => 'Missing required fields']);
             exit;
         }
         $before = $this->warehouseModel->getProductionHistoryById($history_id);
-        $result = $this->warehouseModel->editHistoryRecord($history_id, $new_added_quantity, $new_lot, $_SESSION['user_id']);
+        $result = $this->warehouseModel->editHistoryRecord($history_id, $new_added_quantity, $new_lot, $_SESSION['user_id'], $new_item_id);
         if ($result) {
             $after = $this->warehouseModel->getProductionHistoryById($history_id);
             $oldValues = $before ? [
-                'previous_quantity' => $before['previous_quantity'] ?? null,
                 'added_quantity' => $before['added_quantity'] ?? null,
                 'new_quantity' => $before['new_quantity'] ?? null,
                 'lot_number' => $before['lot_number'] ?? null,
-                'old_added_quantity' => $before['old_added_quantity'] ?? null,
-                'old_lot_number' => $before['old_lot_number'] ?? null,
+                'item_id' => $before['item_id'] ?? null,
+                'item_description' => $before['item_description'] ?? null,
             ] : null;
             $newValues = $after ? [
-                'previous_quantity' => $after['previous_quantity'] ?? null,
                 'added_quantity' => $after['added_quantity'] ?? null,
                 'new_quantity' => $after['new_quantity'] ?? null,
                 'lot_number' => $after['lot_number'] ?? null,
-                'old_added_quantity' => $after['old_added_quantity'] ?? null,
-                'old_lot_number' => $after['old_lot_number'] ?? null,
+                'item_id' => $after['item_id'] ?? null,
+                'item_description' => $after['item_description'] ?? null,
             ] : null;
-            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'admin', 'Updated production quantity and lot for history #' . $history_id, $oldValues, $newValues, 'production_history', $history_id);
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'admin', 'Updated production record for history #' . $history_id, $oldValues, $newValues, 'production_history', $history_id);
             echo json_encode(['success' => true]);
         } else {
             http_response_code(404);
@@ -835,7 +900,7 @@ public function deleteProductionHistory() {
         $deleted = $this->warehouseModel->deleteProductionHistory($historyId);
         if ($deleted) {
             AuditModel::log($_SESSION['user_id'], 'DELETE', 'admin', 'Deleted production history #' . $historyId, null, ['history_id' => $historyId], 'production_history', $historyId);
-            $_SESSION['success'] = 'Production history deleted and quantities were rolled back.';
+            $_SESSION['success'] = 'Production history permanently deleted. Stock was revoked and the lot was purged from tracking and DR availability.';
         } else {
             $_SESSION['error'] = 'Production history not found';
         }
