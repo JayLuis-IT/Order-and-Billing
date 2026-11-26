@@ -1,6 +1,11 @@
 <?php
 require_once __DIR__ . '/core/Config.php';
 \App\Core\Config::init();
+require_once __DIR__ . '/app/helpers/format_helper.php';
+
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
 
 spl_autoload_register(function ($class) {
     $paths = [
@@ -19,7 +24,9 @@ spl_autoload_register(function ($class) {
         'C:\xampp\htdocs\order-billing-system\qc\controllers' => 'App\Controllers',
         'C:\xampp\htdocs\order-billing-system\qc\models' => 'App\Models',
         'C:\xampp\htdocs\order-billing-system\qa\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\qa\models' => 'App\Models'
+        'C:\xampp\htdocs\order-billing-system\qa\models' => 'App\Models',
+        'C:\xampp\htdocs\order-billing-system\rnd\controllers' => 'App\Controllers',
+        'C:\xampp\htdocs\order-billing-system\rnd\models' => 'App\Models'
     ];
     
     foreach ($paths as $baseDir => $prefix) {
@@ -38,12 +45,21 @@ spl_autoload_register(function ($class) {
 $controller = $_GET['controller'] ?? 'auth';
 $action = $_GET['action'] ?? 'login';
 
+// Legacy alias: 'mo' routes were renamed to 'lmr' — redirect old links/bookmarks.
+if ($controller === 'mo') {
+    $qs = $_GET;
+    $qs['controller'] = 'lmr';
+    header('Location: ?' . http_build_query($qs));
+    exit;
+}
+
 $authControllers = ['auth'];
-$warehouseControllers = ['warehouse'];
+$warehouseControllers = ['warehouse', 'lmr'];
 $productionControllers = ['production'];
 $financeControllers = ['finance'];
 $qcControllers = ['qc'];
 $qaControllers = ['qa'];
+$rndControllers = ['rnd'];
 
 if (in_array($controller, $authControllers)) {
     $controllerFile = __DIR__ . "/auth/controllers/{$controller}Controller.php";
@@ -57,6 +73,8 @@ if (in_array($controller, $authControllers)) {
     $controllerFile = __DIR__ . "/qc/controllers/{$controller}Controller.php";
 } elseif (in_array($controller, $qaControllers)) {
     $controllerFile = __DIR__ . "/qa/controllers/{$controller}Controller.php";
+} elseif (in_array($controller, $rndControllers)) {
+    $controllerFile = __DIR__ . "/rnd/controllers/{$controller}Controller.php";
 } else {
     $controllerFile = __DIR__ . "/admin/controllers/{$controller}Controller.php";
 }

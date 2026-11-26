@@ -54,6 +54,3 @@ if ($mismatches === 0) {
     echo "  All lot balances are in sync.\n";
 }
 echo "\nAll done!\n";
-
-
-the quick brown fox jumps over the lazy dog

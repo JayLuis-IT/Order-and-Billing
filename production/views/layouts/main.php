@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -6,6 +6,9 @@
     <title><?= $page_title ?? 'Production Dashboard' ?></title>
     <link href="public/css/bootstrap.min.css" rel="stylesheet">
     <link href="public/css/bootstrap-icons.min.css" rel="stylesheet">
+    <link href="public/css/sweetalert2.min.css" rel="stylesheet">
+    <script src="public/js/sweetalert2.min.js"></script>
+    <script src="public/js/dialogs.js"></script>
     <link href="public/css/style.css" rel="stylesheet">
     <style>
         :root {
@@ -86,6 +89,11 @@
                     <li class="nav-item">
                         <a class="nav-link <?= strpos($page_title ?? '', 'FG Inventory') !== false ? 'active' : '' ?>" href="?controller=production&action=fgInventory">
                             <i class="bi bi-box-seam me-2"></i>FG Inventory
+                        </a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= strpos($page_title ?? '', 'Lots') !== false && strpos($page_title ?? '', 'FG Input') === false ? 'active' : '' ?>" href="?controller=production&action=lots">
+                            <i class="bi bi-stack me-2"></i>Lots
                         </a>
                     </li>
                     <li class="nav-item">

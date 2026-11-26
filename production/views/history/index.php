@@ -91,7 +91,7 @@
                         <?= intval($h['computed_prev_lot_qty'] ?? $h['previous_quantity'] ?? 0) ?>
                     </td>
                     <td>
-                        <span class="text-success">+<?= $h['added_quantity'] ?></span>
+                        <span class="text-success">+<?= formatQty($h['added_quantity']) ?></span>
                         <?php if (!empty($h['pcs_per_case'])): ?>
                             <br><small class="text-muted" title="PCS per Case">/ <?= htmlspecialchars($h['pcs_per_case']) ?> cs</small>
                         <?php endif; ?>
@@ -169,7 +169,7 @@
                     <input type="hidden" name="history_id" id="reportHistoryId">
                     <div class="mb-3">
                         <label class="form-label">Report Type <span class="text-danger">*</span></label>
-                        <select name="report_type" id="reportType" class="form-select" required onchange="updateReportTitle()">
+                        <select name="report_type" id="reportType" class="form-select filter-select" required onchange="updateReportTitle()">
                             <option value="lot_number">Lot No.</option>
                             <option value="quantity">Quantity</option>
                         </select>
@@ -226,29 +226,31 @@ function openReportModal(historyId, lotNumber, addedQty) {
 }
 
 function undoProductionEntry(historyId, button) {
-    if (!confirm('Undo this entry? The quantity will be deducted from the production lot.')) return;
-    button.disabled = true;
-    button.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
-    fetch('?controller=production&action=undoLastFgEntry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ history_ids: [historyId] })
-    })
-    .then(function(response) { return response.json(); })
-    .then(function(data) {
-        if (data.success) {
-            var row = button.closest('tr');
-            if (row) row.remove();
-            return;
-        }
-        alert(data.error || 'Unable to undo this entry.');
-        button.disabled = false;
-        button.innerHTML = '<i class="bi bi-arrow-counterclockwise"></i><span class="undo-countdown"></span>';
-    })
-    .catch(function() {
-        alert('Network error. Please try again.');
-        button.disabled = false;
-        button.innerHTML = '<i class="bi bi-arrow-counterclockwise"></i><span class="undo-countdown"></span>';
+    Dlg.confirm('Undo this entry? The quantity will be deducted from the production lot.').then(function(ok) {
+        if (!ok) return;
+        button.disabled = true;
+        button.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+        fetch('?controller=production&action=undoLastFgEntry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ history_ids: [historyId] })
+        })
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            if (data.success) {
+                var row = button.closest('tr');
+                if (row) row.remove();
+                return;
+            }
+            Dlg.alert(data.error || 'Unable to undo this entry.');
+            button.disabled = false;
+            button.innerHTML = '<i class="bi bi-arrow-counterclockwise"></i><span class="undo-countdown"></span>';
+        })
+        .catch(function() {
+            Dlg.alert('Network error. Please try again.');
+            button.disabled = false;
+            button.innerHTML = '<i class="bi bi-arrow-counterclockwise"></i><span class="undo-countdown"></span>';
+        });
     });
 }
 

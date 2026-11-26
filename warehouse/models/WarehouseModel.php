@@ -6,6 +6,15 @@ use App\Core\BaseModel;
 class WarehouseModel extends BaseModel {
     protected $table = 'users';
 
+    private $backloadModel;
+    private $catalogModel;
+
+    public function __construct() {
+        $this->backloadModel = new BackloadModel();
+        $this->backloadModel->setWarehouseModel($this);
+        $this->catalogModel = new CatalogModel();
+    }
+
     public function getByUsername($username) {
         $sql = "SELECT * FROM users WHERE username = :username AND `remove` = 0";
         $stmt = self::getConnection()->prepare($sql);
@@ -13,25 +22,22 @@ class WarehouseModel extends BaseModel {
         return $stmt->fetch();
     }
 
+    // â”€â”€â”€ Catalog (delegated to CatalogModel) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
     public function getCustomers() {
-        $sql = "SELECT * FROM customers WHERE `remove` = 0 AND status = 1 ORDER BY customer_code ASC";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute();
-        return $stmt->fetchAll();
+        return $this->catalogModel->getCustomers();
+    }
+
+    public function getCustomerById($customer_id) {
+        return $this->catalogModel->getCustomerById($customer_id);
     }
 
     public function getItems() {
-        $sql = "SELECT * FROM items WHERE `remove` = 0 AND status = 1 ORDER BY item_code ASC";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute();
-        return $stmt->fetchAll();
+        return $this->catalogModel->getItems();
     }
 
     public function getItemsByCustomer($customer_id) {
-        $sql = "SELECT * FROM items WHERE `remove` = 0 AND status = 1 AND customer_id = :customer_id ORDER BY item_code ASC";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['customer_id' => $customer_id]);
-        return $stmt->fetchAll();
+        return $this->catalogModel->getItemsByCustomer($customer_id);
     }
 
     public function createPurchaseOrder($data) {
@@ -49,16 +55,17 @@ class WarehouseModel extends BaseModel {
         return self::getConnection()->lastInsertId();
     }
 
-    public function createPurchaseOrderItem($po_id, $item_id, $quantity, $unit_price, $uom = 'PCS') {
-        $sql = "INSERT INTO purchase_order_items (po_id, item_id, quantity, unit_price, item_uom) 
-                VALUES (:po_id, :item_id, :quantity, :unit_price, :item_uom)";
+    public function createPurchaseOrderItem($po_id, $item_id, $quantity, $unit_price, $uom = 'PCS', $item_code = null) {
+        $sql = "INSERT INTO purchase_order_items (po_id, item_id, quantity, unit_price, item_uom, item_code) 
+                VALUES (:po_id, :item_id, :quantity, :unit_price, :item_uom, :item_code)";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute([
             'po_id' => $po_id,
             'item_id' => $item_id,
             'quantity' => $quantity,
             'unit_price' => $unit_price,
-            'item_uom' => $uom
+            'item_uom' => $uom,
+            'item_code' => $item_code
         ]);
         
         $poi_id = self::getConnection()->lastInsertId();
@@ -81,7 +88,7 @@ class WarehouseModel extends BaseModel {
         return $stmt->execute(['po_id' => $po_id, 'po_id2' => $po_id]);
     }
 
-    public function updatePurchaseOrderItem($poi_id, $quantity, $item_id = null, $unit_price = null, $item_uom = null) {
+    public function updatePurchaseOrderItem($poi_id, $quantity, $item_id = null, $unit_price = null, $item_uom = null, $item_code = null) {
         $fields = ['quantity' => $quantity, 'poi_id' => $poi_id];
         $set = "quantity = :quantity";
         if ($item_id !== null) {
@@ -95,6 +102,10 @@ class WarehouseModel extends BaseModel {
         if ($item_uom !== null) {
             $set .= ", item_uom = :item_uom";
             $fields['item_uom'] = $item_uom;
+        }
+        if ($item_code !== null) {
+            $set .= ", item_code = :item_code";
+            $fields['item_code'] = $item_code;
         }
         $sql = "UPDATE purchase_order_items SET $set WHERE poi_id = :poi_id";
         $stmt = self::getConnection()->prepare($sql);
@@ -112,12 +123,19 @@ class WarehouseModel extends BaseModel {
     }
 
     public function getPurchaseOrders() {
-        $sql = "SELECT po.*, c.customer_name, u.full_name as requested_by_name 
-                FROM purchase_orders po 
-                LEFT JOIN customers c ON po.customer_id = c.customer_id 
-                LEFT JOIN users u ON po.requested_by = u.user_id 
+        $sql = "SELECT po.*, c.customer_name, u.full_name as requested_by_name
+                FROM purchase_orders po
+                LEFT JOIN customers c ON po.customer_id = c.customer_id
+                LEFT JOIN users u ON po.requested_by = u.user_id
                 WHERE po.`remove` = 0
-                ORDER BY po.last_update DESC";
+                ORDER BY CASE
+                        WHEN po.manually_closed = 1
+                            OR (SELECT COALESCE(SUM(poiS.delivered_quantity), 0) FROM purchase_order_items poiS WHERE poiS.po_id = po.po_id) >= (SELECT COALESCE(SUM(poiQ.quantity), 0) FROM purchase_order_items poiQ WHERE poiQ.po_id = po.po_id)
+                            OR NOT EXISTS (SELECT 1 FROM purchase_order_items cci WHERE cci.po_id = po.po_id AND cci.manually_closed = 0) THEN 2
+                        WHEN (SELECT COALESCE(SUM(poiD.delivered_quantity), 0) FROM purchase_order_items poiD WHERE poiD.po_id = po.po_id) > 0 THEN 0
+                        ELSE 1
+                    END ASC,
+                    po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute();
         return $stmt->fetchAll();
@@ -321,22 +339,12 @@ class WarehouseModel extends BaseModel {
         $conn->prepare("UPDATE purchase_orders SET delivered_quantity = :delivered WHERE po_id = :po_id")
             ->execute(['delivered' => $totalDelivered, 'po_id' => $poId]);
 
-        $hasCompletedAt = (bool)$conn->query("SHOW COLUMNS FROM purchase_orders LIKE 'completed_at'")->fetch();
         if ($allItemsComplete) {
-            if ($hasCompletedAt) {
-                $conn->prepare("UPDATE purchase_orders SET status = 'delivered', completed_at = COALESCE(completed_at, NOW()) WHERE po_id = :po_id")
-                    ->execute(['po_id' => $poId]);
-            } else {
-                $conn->prepare("UPDATE purchase_orders SET status = 'delivered' WHERE po_id = :po_id")
-                    ->execute(['po_id' => $poId]);
-            }
-        } elseif ($hasCompletedAt) {
+            $conn->prepare("UPDATE purchase_orders SET status = 'delivered', completed_at = COALESCE(completed_at, NOW()) WHERE po_id = :po_id")
+                ->execute(['po_id' => $poId]);
+        } else {
             $conn->prepare("UPDATE purchase_orders SET status = CASE WHEN :delivered > 0 THEN 'accepted' ELSE 'pending' END,
                     completed_at = NULL WHERE po_id = :po_id")
-                ->execute(['delivered' => $totalDelivered, 'po_id' => $poId]);
-        } else {
-            $conn->prepare("UPDATE purchase_orders SET status = CASE WHEN :delivered > 0 THEN 'accepted' ELSE 'pending' END
-                    WHERE po_id = :po_id")
                 ->execute(['delivered' => $totalDelivered, 'po_id' => $poId]);
         }
         return true;
@@ -433,135 +441,123 @@ class WarehouseModel extends BaseModel {
 
     public function deleteProductionHistory($historyId) {
         $conn = self::getConnection();
-        $stmt = $conn->prepare("SELECT poi_id, po_id, added_quantity, lot_number, item_id FROM production_history WHERE history_id = :history_id");
-        $stmt->execute(['history_id' => $historyId]);
-        $history = $stmt->fetch();
-        if (!$history) return false;
-
         $conn->beginTransaction();
         try {
-            // 1. Revoke stock: strip the added quantity from Stock on Hand / inventory
-            if (!empty($history['lot_number'])) {
-                if (!empty($history['poi_id'])) {
-                    $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
-                        WHERE poi_id = :poi_id AND lot_number = :lot_number AND `is_removed` = 0")
-                        ->execute([
-                            'removed_qty' => $history['added_quantity'],
-                            'poi_id' => $history['poi_id'],
-                            'lot_number' => $history['lot_number']
-                        ]);
-                } elseif (!empty($history['item_id'])) {
-                    // Independent FG lot: revoke by item + lot
-                    $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
-                        WHERE item_id = :item_id AND lot_number = :lot_number AND `is_removed` = 0")
-                        ->execute([
-                            'removed_qty' => $history['added_quantity'],
-                            'item_id' => $history['item_id'],
-                            'lot_number' => $history['lot_number']
-                        ]);
-                }
+            $stmt = $conn->prepare("SELECT history_id, po_id, poi_id, item_id, lot_number,
+                                           added_quantity, sts_ref, pcs_per_case
+                                    FROM production_history
+                                    WHERE history_id = :history_id FOR UPDATE");
+            $stmt->execute(['history_id' => $historyId]);
+            $history = $stmt->fetch();
+            if (!$history) {
+                $conn->rollBack();
+                return false;
             }
 
-            // 2. Purge lot tracking: empty lot rows vanish completely when unreferenced
-            if (!empty($history['lot_number'])) {
-                $purgeCondition = "`is_removed` = 0 AND quantity_produced <= 0 AND lot_number = :lot_number";
-                $purgeParams = ['lot_number' => $history['lot_number']];
-                if (!empty($history['poi_id'])) {
-                    $purgeCondition .= " AND poi_id = :poi_id";
-                    $purgeParams['poi_id'] = $history['poi_id'];
+            if (!empty($history['item_id']) && $history['lot_number'] !== null && $history['lot_number'] !== '') {
+                $lotStmt = $conn->prepare("SELECT lot_id, quantity_produced, pcs_per_case
+                                            FROM production_lots
+                                            WHERE item_id = :item_id AND lot_number = :lot_number AND `is_removed` = 0
+                                            FOR UPDATE");
+                $lotStmt->execute([
+                    'item_id' => $history['item_id'],
+                    'lot_number' => $history['lot_number'],
+                ]);
+                $lots = $lotStmt->fetchAll();
+
+                $toRemove = max(0, intval($history['added_quantity']));
+                $poolTotal = 0;
+                foreach ($lots as $l) {
+                    $poolTotal += max(0, intval($l['quantity_produced']));
                 }
-                $purgeGet = $conn->prepare("SELECT lot_id FROM production_lots WHERE $purgeCondition");
-                $purgeGet->execute($purgeParams);
-                foreach ($purgeGet->fetchAll() as $lotRow) {
-                    // Only soft-remove if deliveries or backloads still reference the lot
-                    $refCheck = $conn->prepare("SELECT
-                        (SELECT COUNT(*) FROM deliveries WHERE lot_id = :lot_id1 AND `remove` = 0) +
-                        (SELECT COUNT(*) FROM backloads WHERE lot_id = :lot_id2 AND `remove` = 0) as refs");
-                    $refCheck->execute(['lot_id1' => $lotRow['lot_id'], 'lot_id2' => $lotRow['lot_id']]);
-                    if ((int)$refCheck->fetchColumn() === 0) {
-                        $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
-                            ->execute(['lot_id' => $lotRow['lot_id']]);
-                    } else {
-                        $conn->prepare("UPDATE production_lots SET `is_removed` = 1 WHERE lot_id = :lot_id")
-                            ->execute(['lot_id' => $lotRow['lot_id']]);
+                if ($toRemove > 0 && $poolTotal < $toRemove) {
+                    throw new \RuntimeException('Lot "' . $history['lot_number'] . '" pool quantity (' . $poolTotal
+                        . ') is smaller than this entry (' . $toRemove . '). Reconcile lot quantities before deleting.');
+                }
+
+                // Absorb the deduction across the lot's rows: prefer the row sharing this
+                // entry's pcs_per_case, then the largest row. Never lets any row go negative
+                // and never deducts more than once per group (item_id + lot_number).
+                $pcs = $history['pcs_per_case'] !== null ? intval($history['pcs_per_case']) : null;
+                usort($lots, function ($a, $b) use ($pcs) {
+                    $aMatch = ($pcs !== null && $a['pcs_per_case'] !== null && intval($a['pcs_per_case']) === $pcs) ? 1 : 0;
+                    $bMatch = ($pcs !== null && $b['pcs_per_case'] !== null && intval($b['pcs_per_case']) === $pcs) ? 1 : 0;
+                    if ($aMatch !== $bMatch) return $bMatch - $aMatch;
+                    return max(0, intval($b['quantity_produced'])) - max(0, intval($a['quantity_produced']));
+                });
+
+                $remaining = $toRemove;
+                $updStmt = $conn->prepare("UPDATE production_lots SET quantity_produced = quantity_produced - :take
+                                            WHERE lot_id = :lot_id");
+                foreach ($lots as $l) {
+                    if ($remaining <= 0) break;
+                    $take = min(max(0, intval($l['quantity_produced'])), $remaining);
+                    if ($take > 0) {
+                        $updStmt->execute(['take' => $take, 'lot_id' => $l['lot_id']]);
+                        $remaining -= $take;
                     }
                 }
-            }
 
-            // 2b. Orphan purge: remove leftover lot rows of this lot that no active
-            //     production history entry backs anymore (e.g. residue from edits/tests)
-            if (!empty($history['lot_number'])) {
-                $scopeItem = null;
-                if (!empty($history['poi_id'])) {
-                    $scopeItem = self::getConnection()->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id");
-                    $scopeItem->execute(['poi_id' => $history['poi_id']]);
-                    $scopeItem = $scopeItem->fetchColumn() ?: ($history['item_id'] ?: null);
-                } else {
-                    $scopeItem = $history['item_id'] ?: null;
-                }
-                if ($scopeItem) {
-                    $orphanGet = $conn->prepare("SELECT pl.lot_id, pl.quantity_produced FROM production_lots pl
-                        WHERE pl.lot_number = :lot_number AND pl.`is_removed` = 0
-                          AND (pl.item_id = :item_id OR pl.poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
-                    $orphanGet->execute(['lot_number' => $history['lot_number'], 'item_id' => $scopeItem, 'item_id2' => $scopeItem]);
-                    foreach ($orphanGet->fetchAll() as $orphan) {
-                        $histCheck = $conn->prepare("SELECT COUNT(*) FROM production_history ph
-                            WHERE ph.`is_removed` = 0 AND ph.lot_number = :lot_number
-                              AND (ph.item_id = :item_id OR ph.poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
-                        $histCheck->execute(['lot_number' => $history['lot_number'], 'item_id' => $scopeItem, 'item_id2' => $scopeItem]);
-                        if ((int)$histCheck->fetchColumn() === 0) {
-                            $refCheck = $conn->prepare("SELECT
-                                (SELECT COUNT(*) FROM deliveries WHERE lot_id = :lot_id1 AND `remove` = 0) +
-                                (SELECT COUNT(*) FROM backloads WHERE lot_id = :lot_id2 AND `remove` = 0) as refs");
-                            $refCheck->execute(['lot_id1' => $orphan['lot_id'], 'lot_id2' => $orphan['lot_id']]);
-                            if ((int)$refCheck->fetchColumn() === 0) {
-                                $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
-                                    ->execute(['lot_id' => $orphan['lot_id']]);
-                            } else {
-                                $conn->prepare("UPDATE production_lots SET `is_removed` = 1, quantity_produced = 0 WHERE lot_id = :lot_id")
-                                    ->execute(['lot_id' => $orphan['lot_id']]);
-                            }
-                        }
-                    }
+                // Remove lot rows that are now empty (Lot Tracker / FG inventory stop showing them)
+                $emptyStmt = $conn->prepare("SELECT lot_id FROM production_lots
+                                             WHERE item_id = :item_id AND lot_number = :lot_number
+                                               AND quantity_produced <= 0 AND `is_removed` = 0");
+                $emptyStmt->execute([
+                    'item_id' => $history['item_id'],
+                    'lot_number' => $history['lot_number'],
+                ]);
+                foreach ($emptyStmt->fetchAll() as $empty) {
+                    $this->removeLotRow(intval($empty['lot_id']), $conn);
                 }
             }
 
-            // 3. Cascade produced counts on PO item and PO
             if (!empty($history['poi_id'])) {
                 $this->recalculateProducedQuantity($history['poi_id'], $conn);
-            } elseif (!empty($history['item_id'])) {
-                // Recalculate produced_quantity for any PO items that carried this lot's stock
-                $fixStmt = $conn->prepare("UPDATE purchase_order_items poi
-                    SET produced_quantity = (
-                        SELECT COALESCE(SUM(pl.quantity_produced), 0) FROM production_lots pl
-                        WHERE pl.poi_id = poi.poi_id AND pl.`is_removed` = 0
-                    )
-                    WHERE poi.item_id = :item_id AND poi.`produced_quantity` > 0");
-                $fixStmt->execute(['item_id' => $history['item_id']]);
-                $fixStmt = $conn->prepare("UPDATE purchase_orders po
-                    SET produced_quantity = (SELECT COALESCE(SUM(produced_quantity), 0) FROM purchase_order_items WHERE po_id = po.po_id)
-                    WHERE po.po_id IN (SELECT DISTINCT po_id FROM purchase_order_items WHERE item_id = :item_id)");
-                $fixStmt->execute(['item_id' => $history['item_id']]);
             }
 
-            // 4. Remove related records so no residual trace remains
             $conn->prepare("DELETE FROM production_reports WHERE history_id = :history_id")
                 ->execute(['history_id' => $historyId]);
 
-            // 5. Hard delete the production history record itself
             $conn->prepare("DELETE FROM production_history WHERE history_id = :history_id")
                 ->execute(['history_id' => $historyId]);
 
-            // 6. Final guard: re-sync the lot group so quantities can never drift
-            if (!empty($history['item_id']) && !empty($history['lot_number'])) {
-                $this->reconcileLotGroup($history['item_id'], $history['lot_number'], $conn);
-            }
-
             $conn->commit();
-            return true;
+            return $history;
         } catch (\Exception $e) {
             $conn->rollBack();
             throw $e;
+        }
+    }
+
+    /**
+     * Remove an emptied production_lots row. Hard-deletes the row when nothing
+     * references it; otherwise falls back to a soft delete so the RESTRICT foreign
+     * keys on deliveries/backloads and the deliveries.lot_items JSON stay intact.
+     * In both cases the lot disappears from Lot Tracker / FG inventory views
+     * (they only read is_removed = 0 rows).
+     */
+    private function removeLotRow($lotId, $conn) {
+        $refStmt = $conn->prepare("SELECT (
+                                        EXISTS(SELECT 1 FROM deliveries WHERE lot_id = :l1)
+                                      + EXISTS(SELECT 1 FROM backloads WHERE lot_id = :l2)
+                                      + EXISTS(SELECT 1 FROM delivery_reports WHERE lot_id = :l3)
+                                      + EXISTS(SELECT 1 FROM deliveries WHERE lot_items LIKE :l4)
+                                    ) AS ref_count");
+        $pattern = '%' . '"lot_id":' . $lotId . '%';
+        $refStmt->execute([
+            'l1' => $lotId,
+            'l2' => $lotId,
+            'l3' => $lotId,
+            'l4' => $pattern,
+        ]);
+        $refCount = intval($refStmt->fetchColumn());
+
+        if ($refCount > 0) {
+            $conn->prepare("UPDATE production_lots SET `is_removed` = 1 WHERE lot_id = :lot_id")
+                ->execute(['lot_id' => $lotId]);
+        } else {
+            $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
+                ->execute(['lot_id' => $lotId]);
         }
     }
 
@@ -572,6 +568,24 @@ class WarehouseModel extends BaseModel {
         $result = $stmt->fetch();
         $next = ($result['max_num'] ?? 0) + 1;
         return 'PO-' . str_pad($next, 5, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Supplier options behind the Purchasing PO modals' supplier dropdown.
+     * TEMPORARY static list: when the suppliers table ships, replace the body
+     * with e.g. SELECT supplier_id AS id, supplier_name AS name
+     *          FROM suppliers WHERE `remove` = 0 ORDER BY supplier_name
+     * and nothing else changes â€” both the purchasingPo view (server-rendered
+     * options) and WarehouseController::getSuppliers() (JSON hook) read this.
+     */
+    public function getSuppliers() {
+        return [
+            ['id' => 1, 'name' => 'Supplier 1'],
+            ['id' => 2, 'name' => 'Supplier 2'],
+            ['id' => 3, 'name' => 'Supplier 3'],
+            ['id' => 4, 'name' => 'Supplier 4'],
+            ['id' => 5, 'name' => 'Supplier 5'],
+        ];
     }
 
     public function updateProducedQuantity($po_id, $added_quantity, $user_id) {
@@ -731,7 +745,7 @@ class WarehouseModel extends BaseModel {
     }
 
     public function getProductionHistoryById($historyId) {
-        $stmt = self::getConnection()->prepare("SELECT history_id, poi_id, po_id, lot_number, added_quantity, previous_quantity, new_quantity, item_id, item_description FROM production_history WHERE history_id = :history_id");
+        $stmt = self::getConnection()->prepare("SELECT history_id, po_id, poi_id, lot_number, added_quantity, previous_quantity, new_quantity, old_added_quantity, old_lot_number FROM production_history WHERE history_id = :history_id");
         $stmt->execute(['history_id' => $historyId]);
         return $stmt->fetch();
     }
@@ -791,16 +805,55 @@ class WarehouseModel extends BaseModel {
         }
         if (!empty($filters['delivery_status'])) {
             if ($filters['delivery_status'] === 'open') {
-                $sql .= " AND po.delivered_quantity < po.total_quantity";
+                $sql .= " AND po.manually_closed = 0 AND po.delivered_quantity < po.total_quantity
+                          AND EXISTS (SELECT 1 FROM purchase_order_items oc WHERE oc.po_id = po.po_id AND oc.manually_closed = 0)";
             } elseif ($filters['delivery_status'] === 'closed') {
-                $sql .= " AND po.delivered_quantity >= po.total_quantity";
+                $sql .= " AND (po.manually_closed = 1 OR po.delivered_quantity >= po.total_quantity
+                          OR NOT EXISTS (SELECT 1 FROM purchase_order_items cc WHERE cc.po_id = po.po_id AND cc.manually_closed = 0))";
             }
         }
 
-        $sql .= " ORDER BY po.last_update DESC";
+        $sql .= " ORDER BY CASE
+                        WHEN po.manually_closed = 1
+                            OR (SELECT COALESCE(SUM(poiS2.delivered_quantity), 0) FROM purchase_order_items poiS2 WHERE poiS2.po_id = po.po_id) >= (SELECT COALESCE(SUM(poiQ2.quantity), 0) FROM purchase_order_items poiQ2 WHERE poiQ2.po_id = po.po_id)
+                            OR NOT EXISTS (SELECT 1 FROM purchase_order_items cci2 WHERE cci2.po_id = po.po_id AND cci2.manually_closed = 0) THEN 2
+                        WHEN (SELECT COALESCE(SUM(poiD2.delivered_quantity), 0) FROM purchase_order_items poiD2 WHERE poiD2.po_id = po.po_id) > 0 THEN 0
+                        ELSE 1
+                    END ASC,
+                    po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
+    }
+
+    public function closePurchaseOrder($poId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_orders SET manually_closed = 1, closed_at = NOW() WHERE po_id = :po_id AND `remove` = 0");
+        $stmt->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_order_items SET manually_closed = 1, closed_at = NOW() WHERE po_id = :po_id AND manually_closed = 0")
+            ->execute(['po_id' => $poId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function reopenPurchaseOrder($poId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_orders SET manually_closed = 0, closed_at = NULL WHERE po_id = :po_id AND `remove` = 0");
+        $stmt->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_order_items SET manually_closed = 0, closed_at = NULL WHERE po_id = :po_id")
+            ->execute(['po_id' => $poId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function closePurchaseOrderItem($poiId) {
+        $stmt = self::getConnection()->prepare("UPDATE purchase_order_items SET manually_closed = 1, closed_at = NOW() WHERE poi_id = :poi_id");
+        $stmt->execute(['poi_id' => $poiId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function reopenPurchaseOrderItem($poiId) {
+        $stmt = self::getConnection()->prepare("UPDATE purchase_order_items SET manually_closed = 0, closed_at = NULL WHERE poi_id = :poi_id");
+        $stmt->execute(['poi_id' => $poiId]);
+        return $stmt->rowCount() > 0;
     }
 
     public function getDeliveriesFiltered($filters = []) {
@@ -1003,7 +1056,9 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po 
                 LEFT JOIN customers c ON po.customer_id = c.customer_id 
                 LEFT JOIN users u ON po.requested_by = u.user_id 
-                WHERE po.`remove` = 0 
+                WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND EXISTS (SELECT 1 FROM purchase_order_items oi2 WHERE oi2.po_id = po.po_id AND oi2.manually_closed = 0)
                 AND po.delivered_quantity < po.total_quantity";
         $params = [];
 
@@ -1116,27 +1171,49 @@ class WarehouseModel extends BaseModel {
         }
     }
 
-    public function getLotsByPOItem($poi_id) {
+    public function getLotsByPOItem($poi_id, $po_id = null) {
         $conn = self::getConnection();
 
-        $poiStmt = $conn->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id LIMIT 1");
-        $poiStmt->execute(['poi_id' => $poi_id]);
-        $item_id = $poiStmt->fetchColumn();
+        // When po_id is provided, derive lots from deliveries' lot_items JSON
+        // This matches how delivered_quantity is computed in purchase_order_items
+        if (!is_null($po_id)) {
+            $stmt = $conn->prepare("SELECT lot_items FROM deliveries 
+                WHERE po_id = :po_id AND lot_items IS NOT NULL AND `remove` = 0");
+            $stmt->execute(['po_id' => $po_id]);
 
-        // Group strictly by lot_number so every lot appears once with all quantities summed
-        $sql = "SELECT MIN(lot_id) as lot_id, MIN(poi_id) as poi_id, lot_number, SUM(quantity_produced) as quantity_produced,
-                       MIN(lot_date) as lot_date, MIN(created_by) as created_by, MIN(date_created) as date_created
-                FROM production_lots
-                WHERE (poi_id = :poi_id" . ($item_id ? " OR (item_id = :item_id AND poi_id IS NULL)" : "") . ")
-                AND `is_removed` = 0
-                GROUP BY lot_number
+            $lotMap = [];
+            while ($r = $stmt->fetch(\PDO::FETCH_ASSOC)) {
+                $items = json_decode($r['lot_items'], true);
+                if (!is_array($items)) continue;
+                foreach ($items as $li) {
+                    $lPoi = (int)($li['poi_id'] ?? 0);
+                    $qty = (int)($li['qty'] ?? 0);
+                    $lotNum = $li['lot_number'] ?? '';
+                    if ($lPoi == $poi_id && $qty > 0 && $lotNum !== '') {
+                        if (!isset($lotMap[$lotNum])) {
+                            $lotMap[$lotNum] = ['lot_number' => $lotNum, 'quantity_delivered' => 0];
+                        }
+                        $lotMap[$lotNum]['quantity_delivered'] += $qty;
+                    }
+                }
+            }
+
+            ksort($lotMap);
+            return array_values($lotMap);
+        }
+
+        // Fallback: return production lots (used by FG inventory / reports)
+        $sql = "SELECT pl.lot_id, pl.poi_id, pl.lot_number, pl.quantity_produced,
+                       MIN(pl.lot_date) as lot_date, MIN(pl.created_by) as created_by, MIN(pl.date_created) as date_created
+                FROM production_lots pl
+                WHERE pl.poi_id = :poi_id
+                AND pl.is_removed = 0 
+                GROUP BY pl.lot_id, pl.lot_number, pl.quantity_produced
                 ORDER BY lot_number ASC, date_created ASC";
-        $params = ['poi_id' => $poi_id];
-        if ($item_id) $params['item_id'] = $item_id;
 
         $stmt = $conn->prepare($sql);
-        $stmt->execute($params);
-        return $stmt->fetchAll();
+        $stmt->execute(['poi_id' => $poi_id]);
+        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
     }
 
     public function getAvailableLotsForPO($po_id) {
@@ -1175,17 +1252,10 @@ class WarehouseModel extends BaseModel {
         $allPoiIds = array_column($normalItems, 'poi_id');
         if (empty($allPoiIds)) return [];
 
-        // Include PO-item-bound lots AND independent lots (poi_id NULL) matching the PO's items
         $placeholders = implode(',', array_fill(0, count($allPoiIds), '?'));
-        $itemIds = array_values(array_unique(array_filter(array_column($normalItems, 'item_id'))));
-        $itemPlaceholders = $itemIds ? implode(',', array_fill(0, count($itemIds), '?')) : null;
-        $sql = "SELECT l.* FROM production_lots l
-                WHERE (l.poi_id IN ($placeholders)
-                " . ($itemPlaceholders ? "OR (l.poi_id IS NULL AND l.item_id IN ($itemPlaceholders))" : "") . ")
-                AND l.`is_removed` = 0";
-        $order = array_merge(array_values($allPoiIds), $itemIds);
-        $stmt2 = $conn->prepare($sql);
-        $stmt2->execute($order);
+        $stmt2 = $conn->prepare("SELECT l.* FROM production_lots l 
+                WHERE l.poi_id IN ($placeholders) AND l.`is_removed` = 0");
+        $stmt2->execute(array_values($allPoiIds));
         $lots = $stmt2->fetchAll();
 
         $merged = [];
@@ -1214,19 +1284,15 @@ class WarehouseModel extends BaseModel {
 
     public function getAvailableLotsForDelivery($poi_id) {
         $conn = self::getConnection();
-        $poiStmt = $conn->prepare("SELECT po_id, item_id FROM purchase_order_items WHERE poi_id = :poi_id");
+        $poiStmt = $conn->prepare("SELECT po_id FROM purchase_order_items WHERE poi_id = :poi_id");
         $poiStmt->execute(['poi_id' => $poi_id]);
-        $item = $poiStmt->fetch();
-        if (!$item || empty($item['po_id'])) return [];
-        $po_id = $item['po_id'];
-        $item_id = $item['item_id'];
+        $po_id = $poiStmt->fetchColumn();
+        if (!$po_id) return [];
 
-        // PO-item-bound lots AND independent lots (poi_id NULL) of the same item
-        $sql = "SELECT l.* FROM production_lots l
-                WHERE (l.poi_id = :poi_id OR (l.poi_id IS NULL AND l.item_id = :item_id))
-                AND l.`is_removed` = 0";
+        $sql = "SELECT l.* FROM production_lots l 
+                WHERE l.poi_id = :poi_id AND l.`is_removed` = 0";
         $stmt = $conn->prepare($sql);
-        $stmt->execute(['poi_id' => $poi_id, 'item_id' => $item_id]);
+        $stmt->execute(['poi_id' => $poi_id]);
         $lots = $stmt->fetchAll();
 
         $stmt2 = $conn->prepare("SELECT delivery_id, lot_items FROM deliveries 
@@ -1280,23 +1346,11 @@ class WarehouseModel extends BaseModel {
     }
 
     public function getItemByPoiId($poi_id) {
-        if (!$poi_id) return null;
-        $sql = "SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.uom_conversion, poi.unit_price
-                FROM purchase_order_items poi
-                JOIN items i ON poi.item_id = i.item_id
-            WHERE poi.poi_id = :poi_id AND i.remove = 0";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['poi_id' => $poi_id]);
-        return $stmt->fetch();
+        return $this->catalogModel->getItemByPoiId($poi_id);
     }
 
     public function getItemById($item_id) {
-        if (!$item_id) return null;
-        $sql = "SELECT item_id, item_code, item_description, item_uom, uom_conversion 
-                FROM items WHERE item_id = :item_id AND `remove` = 0";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['item_id' => $item_id]);
-        return $stmt->fetch();
+        return $this->catalogModel->getItemById($item_id);
     }
 
     public function getLotById($lot_id) {
@@ -1329,9 +1383,12 @@ class WarehouseModel extends BaseModel {
                     WHERE po_id = :po_id AND lot_items IS NOT NULL AND `remove` = 0");
             $stmt2->execute(['po_id' => $po_id]);
         } else {
+            // For independent lots, search deliveries containing this lot_id in JSON
+            $lotIdJson = json_encode(intval($lot_id));
             $stmt2 = $conn->prepare("SELECT lot_items FROM deliveries 
-                    WHERE lot_items IS NOT NULL AND `remove` = 0");
-            $stmt2->execute();
+                    WHERE lot_items IS NOT NULL AND `remove` = 0
+                    AND lot_items LIKE :pattern");
+            $stmt2->execute(['pattern' => '%"lot_id":' . $lot_id . '%']);
         }
         $deliveredJson = 0;
         while ($r = $stmt2->fetch()) {
@@ -1595,7 +1652,7 @@ class WarehouseModel extends BaseModel {
             ->execute(['delivery_id' => $deliveryId]);
 
         if ($report['report_type'] === 'quantity' && $report['lot_id']) {
-            // 3a. Quantity report — update lot_items JSON
+            // 3a. Quantity report â€” update lot_items JSON
             $lotId = $report['lot_id'];
             $lotItems = json_decode($report['lot_items'] ?? '[]', true);
             if (!is_array($lotItems)) $lotItems = [];
@@ -1632,7 +1689,7 @@ class WarehouseModel extends BaseModel {
             ) WHERE po.po_id = :po_id2")
                 ->execute(['po_id' => $report['po_id'], 'po_id2' => $report['po_id']]);
         } elseif ($report['report_type'] === 'dr_number' && $newDrNumber) {
-            // 3b. DR Number report — update dr_number
+            // 3b. DR Number report â€” update dr_number
             $conn->prepare("UPDATE deliveries SET dr_number = :dr_number
                 WHERE delivery_id = :delivery_id")
                 ->execute(['dr_number' => $newDrNumber, 'delivery_id' => $deliveryId]);
@@ -1654,6 +1711,14 @@ class WarehouseModel extends BaseModel {
         $params = ['delivery_id' => $deliveryId];
 
         if (isset($data['dr_number'])) {
+            // Get current dr_number to store as old
+            $stmt = $conn->prepare("SELECT dr_number FROM deliveries WHERE delivery_id = :delivery_id");
+            $stmt->execute(['delivery_id' => $deliveryId]);
+            $current = $stmt->fetch();
+            if ($current && $current['dr_number'] !== trim($data['dr_number']) && !empty($current['dr_number'])) {
+                $fields[] = 'old_dr_number = :old_dr_number';
+                $params['old_dr_number'] = $current['dr_number'];
+            }
             $fields[] = 'dr_number = :dr_number';
             $params['dr_number'] = trim($data['dr_number']);
         }
@@ -2109,7 +2174,9 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po 
                 LEFT JOIN customers c ON po.customer_id = c.customer_id 
                 LEFT JOIN users u ON po.requested_by = u.user_id 
-                WHERE po.`remove` = 0 
+                WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND EXISTS (SELECT 1 FROM purchase_order_items oi WHERE oi.po_id = po.po_id AND oi.manually_closed = 0)
                 AND po.produced_quantity > po.delivered_quantity
                 ORDER BY po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
@@ -2206,6 +2273,19 @@ class WarehouseModel extends BaseModel {
             $conn->rollBack();
             throw $e;
         }
+    }
+
+    /** FG PO-item options (poi_id + labels) for the production-history item change dropdown. */
+    public function getItemOptionsForHistoryEdit() {
+        $conn = self::getConnection();
+        $sql = "SELECT poi.poi_id, poi.po_id, i.item_id, i.item_code, i.item_description, i.item_uom,
+                       po.po_number, c.customer_name
+                FROM purchase_order_items poi
+                JOIN purchase_orders po ON po.po_id = poi.po_id AND po.`remove` = 0
+                JOIN customers c ON c.customer_id = po.customer_id
+                JOIN items i ON i.item_id = poi.item_id AND i.item_type = 'FG' AND i.`remove` = 0
+                ORDER BY i.item_code ASC, po.po_number ASC";
+        return $conn->query($sql)->fetchAll(\PDO::FETCH_ASSOC);
     }
 
     public function editHistoryRecord($history_id, $new_added_quantity, $new_lot_number, $edited_by, $new_item_id = null) {
@@ -2362,6 +2442,44 @@ class WarehouseModel extends BaseModel {
             $conn->prepare("DELETE FROM production_reports WHERE history_id = :history_id")
                 ->execute(['history_id' => $history_id]);
 
+            // SOH cascade — when the item changed, revert the produced qty on the
+            // OLD item's stock row and credit it to the NEW item's row (upsert)
+            if ($item_changed) {
+                $conn->prepare("UPDATE inventory_balances SET qty_on_hand = qty_on_hand - :qty
+                    WHERE item_id = :item_id")
+                    ->execute(['qty' => $old_added, 'item_id' => $old_item_id]);
+                $conn->prepare("INSERT INTO inventory_balances (item_id, site_code, qty_on_hand)
+                    VALUES (:item_id, :site, :qty)
+                    ON DUPLICATE KEY UPDATE qty_on_hand = qty_on_hand + :qty2")
+                    ->execute([
+                        'item_id' => $new_item_id,
+                        'site' => self::DEFAULT_SITE_CODE,
+                        'qty' => $new_added_quantity,
+                        'qty2' => $new_added_quantity,
+                    ]);
+            }
+
+            // ── Item change cascade: re-point the lot + production log to the NEW
+            // item's PO line, and move the produced quantity across SOH rows.
+            if ($item_changed) {
+                $effectiveLot = $new_lot_number;
+
+                // Re-point every active lot row of the edited lot to this record's
+                // PO line under the NEW item — production_lots IS the
+                // delivery-availability source, so Deliveries sees the lot for the
+                // right item right away.
+                $conn->prepare("UPDATE production_lots
+                    SET item_id = :new_item
+                    WHERE (poi_id = :poi_id OR (poi_id IS NULL AND item_id = :old_item))
+                      AND lot_number = :lot AND `is_removed` = 0")
+                    ->execute([
+                        'new_item' => $new_item_id,
+                        'poi_id' => $history['poi_id'] ?: 0,
+                        'old_item' => $old_item_id ?: 0,
+                        'lot' => $effectiveLot,
+                    ]);
+            }
+
             $conn->commit();
             return true;
         } catch (\Exception $e) {
@@ -2374,6 +2492,168 @@ class WarehouseModel extends BaseModel {
         $stmt = self::getConnection()->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id");
         $stmt->execute(['poi_id' => $poiId]);
         return $stmt->fetchColumn() ?: null;
+    }
+
+    public function reconcileLotGroup($item_id, $lot_number, $conn = null) {
+        $owns = false;
+        if (!$conn) {
+            $conn = self::getConnection();
+            $owns = true;
+            $conn->beginTransaction();
+        }
+        try {
+            $item_id = (int)$item_id;
+            if (!$item_id || $lot_number === null || trim($lot_number) === '') {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Source of truth
+            $histStmt = $conn->prepare("SELECT COALESCE(SUM(added_quantity), 0) FROM production_history
+                WHERE `is_removed` = 0 AND item_id = :item_id AND lot_number = :lot_number");
+            $histStmt->execute(['item_id' => $item_id, 'lot_number' => $lot_number]);
+            $total = (int)$histStmt->fetchColumn();
+
+            // Lock the group rows
+            $rowsStmt = $conn->prepare("SELECT lot_id, quantity_produced FROM production_lots
+                WHERE lot_number = :lot_number AND `is_removed` = 0
+                AND (item_id = :item_id OR poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))
+                ORDER BY date_created DESC, lot_id DESC
+                FOR UPDATE");
+            $rowsStmt->execute(['lot_number' => $lot_number, 'item_id' => $item_id, 'item_id2' => $item_id]);
+            $rows = $rowsStmt->fetchAll();
+
+            if (empty($rows)) {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Already consistent
+            $currentTotal = array_sum(array_map(fn($r) => (int)$r['quantity_produced'], $rows));
+            if (count($rows) === 1 && $currentTotal === $total) {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Holder: prefer a row referenced by deliveries/backloads, else the newest
+            $holder = null;
+            foreach ($rows as $row) {
+                $lid = (int)$row['lot_id'];
+                $refStmt = $conn->prepare("SELECT
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
+                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
+                if ((int)$refStmt->fetchColumn() > 0) { $holder = $row; break; }
+            }
+            if ($holder === null) $holder = $rows[0];
+
+            $conn->prepare("UPDATE production_lots SET quantity_produced = :qty WHERE lot_id = :lot_id")
+                ->execute(['qty' => $total, 'lot_id' => $holder['lot_id']]);
+
+            foreach ($rows as $row) {
+                if ((int)$row['lot_id'] === (int)$holder['lot_id']) continue;
+                $lid = (int)$row['lot_id'];
+                $refStmt = $conn->prepare("SELECT
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
+                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
+                if ((int)$refStmt->fetchColumn() === 0) {
+                    $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
+                        ->execute(['lot_id' => $lid]);
+                } else {
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = 0 WHERE lot_id = :lot_id")
+                        ->execute(['lot_id' => $lid]);
+                }
+            }
+
+            if ($owns) $conn->commit();
+        } catch (\Exception $e) {
+            if ($owns && $conn->inTransaction()) $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // Consolidated available lots for a single item (used by the Admin DR edit modal).
+    // Availability excludes the delivery being edited so the current lot can be re-picked.
+    public function getLotChoicesForDeliveryEdit($item_id, $delivery_id = null) {
+        $conn = self::getConnection();
+        $sql = "SELECT pl.lot_id, pl.lot_number, pl.pcs_per_case, pl.quantity_produced, pl.lot_date,
+                       COALESCE(i2.item_id, i.item_id) as item_id,
+                       COALESCE(i2.item_code, i.item_code) as item_code,
+                       COALESCE(i2.item_description, i.item_description) as item_description,
+                       i.uom_conversion
+                FROM production_lots pl
+                LEFT JOIN purchase_order_items poi ON pl.poi_id = poi.poi_id
+                LEFT JOIN items i ON pl.item_id = i.item_id
+                LEFT JOIN items i2 ON poi.item_id = i2.item_id
+                WHERE pl.`is_removed` = 0 AND COALESCE(i2.item_id, i.item_id) = :item_id";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(['item_id' => $item_id]);
+        $rows = $stmt->fetchAll();
+        if (empty($rows)) return [];
+
+        $groups = [];
+        foreach ($rows as $row) {
+            $key = $row['lot_number'];
+            if (!isset($groups[$key])) {
+                $groups[$key] = [
+                    'lot_id' => intval($row['lot_id']),
+                    'lot_ids' => [intval($row['lot_id'])],
+                    'item_id' => intval($row['item_id']),
+                    'item_code' => $row['item_code'],
+                    'item_description' => $row['item_description'],
+                    'lot_number' => $row['lot_number'],
+                    'pcs_per_case' => $row['pcs_per_case'] !== null ? intval($row['pcs_per_case']) : null,
+                    'uom_conversion' => $row['uom_conversion'] !== null ? intval($row['uom_conversion']) : null,
+                    'quantity_produced' => 0,
+                    'lot_date' => $row['lot_date'],
+                ];
+            }
+            $groups[$key]['quantity_produced'] += intval($row['quantity_produced']);
+            $groups[$key]['lot_ids'][] = intval($row['lot_id']);
+            if ($row['lot_date'] && ($groups[$key]['lot_date'] === null || strtotime($row['lot_date']) < strtotime($groups[$key]['lot_date']))) {
+                $groups[$key]['lot_date'] = $row['lot_date'];
+            }
+        }
+
+        // Consumption from OTHER deliveries keyed by (item_code, lot_number) — the
+        // immutable lot identity — so delivered counting cannot drift from lot_id churn
+        $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
+        $deliveredStmt->execute(['delivery_id' => $delivery_id ?: 0]);
+        $consumed = [];
+        while ($r = $deliveredStmt->fetch()) {
+            $items = json_decode($r['lot_items'], true);
+            if (!is_array($items)) continue;
+            foreach ($items as $li) {
+                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
+                $consumed[$k] = ($consumed[$k] ?? 0) + intval($li['qty'] ?? 0);
+            }
+        }
+
+        $blStmt = $conn->prepare("SELECT lot_id, SUM(quantity) q FROM backloads WHERE `remove` = 0 GROUP BY lot_id");
+        $blStmt->execute();
+        $backloaded = [];
+        while ($b = $blStmt->fetch()) $backloaded[intval($b['lot_id'])] = intval($b['q']);
+
+        $result = [];
+        foreach ($groups as $key => &$group) {
+            $consumedKey = ($group['item_code'] ?? '') . '|' . $group['lot_number'];
+            $consumedQty = $consumed[$consumedKey] ?? 0;
+            $backQty = 0;
+            foreach ($group['lot_ids'] as $lid) $backQty += $backloaded[$lid] ?? 0;
+            $group['quantity_delivered'] = $consumedQty;
+            $group['available_quantity'] = max(0, $group['quantity_produced'] - $consumedQty + $backQty);
+            $result[] = $group;
+        }
+        unset($group);
+
+        usort($result, function($a, $b) {
+            $d = strtotime($b['lot_date'] ?? '') <=> strtotime($a['lot_date'] ?? '');
+            return $d !== 0 ? $d : strcmp($a['lot_number'], $b['lot_number']);
+        });
+        return $result;
     }
 
     public function getWeeklyDeliveryStats($customerId = null, $weekOffset = 0) {
@@ -2683,19 +2963,13 @@ class WarehouseModel extends BaseModel {
         $allLotIds = $lotIdMap->fetchAll();
 
         $deliveredByKey = [];
-        $ddStmt = self::getConnection()->query("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND lot_items IS NOT NULL");
-        while ($r = $ddStmt->fetch()) {
-            $items = json_decode($r['lot_items'], true);
-            if (!is_array($items)) continue;
-            foreach ($items as $li) {
-                // keyed by (item_code, lot_number) — the immutable lot identity
-                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
-                $deliveredByKey[$k] = ($deliveredByKey[$k] ?? 0) + intval($li['qty'] ?? 0);
-            }
+        foreach ($allLotIds as $lid) {
+            $key = $lid['lot_number'] . '_' . $lid['po_id'] . '_' . $lid['item_id'];
+            $deliveredByKey[$key] = ($deliveredByKey[$key] ?? 0) + ($allDelivered[intval($lid['lot_id'])] ?? 0);
         }
 
         foreach ($allLots as &$lot) {
-            $key = ($lot['item_code'] ?? '') . '|' . $lot['lot_number'];
+            $key = $lot['lot_number'] . '_' . $lot['po_id'] . '_' . $lot['item_id'];
             $lot['quantity_delivered'] = $deliveredByKey[$key] ?? 0;
             $lotBackloaded = 0;
             foreach ($allLotIds as $lid) {
@@ -2705,43 +2979,7 @@ class WarehouseModel extends BaseModel {
             }
             $lot['quantity_backloaded'] = $lotBackloaded;
         }
-        unset($lot);
-
-        // Consolidate to exactly one row per (Item, Lot Number): aggregate all quantities
-        $consolidated = [];
-        foreach ($allLots as $lot) {
-            $key = ($lot['item_id'] ?? 0) . '|' . $lot['lot_number'];
-            if (!isset($consolidated[$key])) {
-                $consolidated[$key] = $lot;
-                continue;
-            }
-            $agg = &$consolidated[$key];
-            $agg['quantity_produced'] += $lot['quantity_produced'];
-            $agg['quantity_delivered'] += $lot['quantity_delivered'];
-            $agg['quantity_backloaded'] += $lot['quantity_backloaded'];
-            // Prefer PO-linked representative info when available
-            if (empty($agg['poi_id']) && !empty($lot['poi_id'])) {
-                $agg['poi_id'] = $lot['poi_id'];
-                $agg['po_id'] = $lot['po_id'];
-                $agg['customer_po_number'] = $lot['customer_po_number'];
-                $agg['customer_name'] = $lot['customer_name'];
-            }
-            // Keep latest lot metadata
-            if (strtotime($lot['lot_date'] ?? '') > strtotime($agg['lot_date'] ?? '')) {
-                $agg['lot_date'] = $lot['lot_date'];
-                $agg['created_by_name'] = $lot['created_by_name'];
-                $agg['created_by'] = $lot['created_by'];
-            }
-        }
-        unset($agg);
-
-        $result = array_values($consolidated);
-        foreach ($result as &$lot) {
-            $lot['available_balance'] = max(0,
-                intval($lot['quantity_produced']) - intval($lot['quantity_delivered']) + intval($lot['quantity_backloaded']));
-        }
-        unset($lot);
-        return $result;
+        return $allLots;
     }
 
     private function getLotIdsByItem($itemId) {
@@ -2868,157 +3106,30 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po
                 JOIN customers c ON c.customer_id = po.customer_id
                 WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND EXISTS (SELECT 1 FROM purchase_order_items ai WHERE ai.po_id = po.po_id AND ai.manually_closed = 0)
                 ORDER BY po.date_created DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute();
         return $stmt->fetchAll();
     }
 
+    // â”€â”€â”€ Backloads (delegated to BackloadModel) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
     public function createBackload($data) {
-        $conn = self::getConnection();
-        $conn->beginTransaction();
-        try {
-            $conn->prepare("INSERT INTO backloads (delivery_id, po_id, poi_id, lot_id, lot_number, quantity, `cases`, reason, backloaded_by, backload_date)
-                VALUES (:delivery_id, :po_id, :poi_id, :lot_id, :lot_number, :quantity, :cases, :reason, :backloaded_by, :backload_date)")
-                ->execute([
-                    'delivery_id' => $data['delivery_id'],
-                    'po_id' => $data['po_id'],
-                    'poi_id' => $data['poi_id'],
-                    'lot_id' => $data['lot_id'],
-                    'lot_number' => $data['lot_number'] ?? '',
-                    'quantity' => $data['quantity'],
-                    'cases' => $data['cases'] ?? null,
-                    'reason' => $data['reason'] ?? '',
-                    'backloaded_by' => $data['backloaded_by'],
-                    'backload_date' => $data['backload_date'] ?? date('Y-m-d')
-                ]);
-
-            $backloadId = $conn->lastInsertId();
-
-            $poiId = $data['poi_id'];
-
-            $delStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE po_id = :po_id AND `remove` = 0 AND lot_items IS NOT NULL");
-            $delStmt->execute(['po_id' => $data['po_id']]);
-            $totalDelivered = 0;
-            while ($delRow = $delStmt->fetch()) {
-                $items = json_decode($delRow['lot_items'], true);
-                if (!is_array($items)) continue;
-                foreach ($items as $li) {
-                    if (intval($li['poi_id'] ?? 0) === intval($poiId)) {
-                        $totalDelivered += intval($li['qty'] ?? 0);
-                    }
-                }
-            }
-
-            $backStmt = $conn->prepare("SELECT COALESCE(SUM(quantity), 0) FROM backloads WHERE poi_id = :poi_id AND `remove` = 0");
-            $backStmt->execute(['poi_id' => $poiId]);
-            $totalBackloaded = intval($backStmt->fetchColumn());
-
-            $newDeliveredQty = max(0, $totalDelivered - $totalBackloaded);
-            $conn->prepare("UPDATE purchase_order_items SET delivered_quantity = :qty WHERE poi_id = :poi_id")
-                ->execute(['qty' => $newDeliveredQty, 'poi_id' => $poiId]);
-
-            $conn->prepare("UPDATE purchase_orders SET delivered_quantity = (
-                SELECT COALESCE(SUM(delivered_quantity), 0) FROM purchase_order_items WHERE po_id = :po_id
-            ) WHERE po_id = :po_id2")
-                ->execute(['po_id' => $data['po_id'], 'po_id2' => $data['po_id']]);
-
-            $this->recalculatePODeliveryStatus($data['po_id']);
-
-            $conn->commit();
-            return $backloadId;
-        } catch (\Exception $e) {
-            $conn->rollBack();
-            throw $e;
-        }
+        return $this->backloadModel->createBackload($data);
     }
 
     public function getBackloads($filters = []) {
-        $sql = "SELECT b.*, d.dr_number, po.customer_po_number, c.customer_name,
-                       i.item_code, i.item_description, u.full_name as backloaded_by_name
-                FROM backloads b
-                INNER JOIN deliveries d ON b.delivery_id = d.delivery_id
-                INNER JOIN purchase_orders po ON b.po_id = po.po_id
-                INNER JOIN customers c ON po.customer_id = c.customer_id
-                INNER JOIN purchase_order_items poi ON b.poi_id = poi.poi_id
-                INNER JOIN items i ON poi.item_id = i.item_id
-                INNER JOIN users u ON b.backloaded_by = u.user_id
-                WHERE b.`remove` = 0";
-        $params = [];
-
-        if (!empty($filters['search'])) {
-            $sql .= " AND (po.customer_po_number LIKE :search OR d.dr_number LIKE :search2)";
-            $params['search'] = '%' . $filters['search'] . '%';
-            $params['search2'] = '%' . $filters['search'] . '%';
-        }
-        if (!empty($filters['customer_id'])) {
-            $sql .= " AND po.customer_id = :customer_id";
-            $params['customer_id'] = $filters['customer_id'];
-        }
-
-        $sql .= " ORDER BY b.date_created DESC";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute($params);
-        return $stmt->fetchAll();
+        return $this->backloadModel->getBackloads($filters);
     }
 
     public function getBackloadsByDeliveryId($delivery_id) {
-        $sql = "SELECT b.*, i.item_code, i.item_description, u.full_name as backloaded_by_name
-                FROM backloads b
-                INNER JOIN purchase_order_items poi ON b.poi_id = poi.poi_id
-                INNER JOIN items i ON poi.item_id = i.item_id
-                INNER JOIN users u ON b.backloaded_by = u.user_id
-                WHERE b.delivery_id = :delivery_id AND b.`remove` = 0
-                ORDER BY b.date_created DESC";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['delivery_id' => $delivery_id]);
-        return $stmt->fetchAll();
+        return $this->backloadModel->getBackloadsByDeliveryId($delivery_id);
     }
 
     public function getDeliveryLotsForBackload($delivery_id) {
-        $sql = "SELECT d.lot_items, d.delivery_id, d.po_id
-                FROM deliveries d
-                WHERE d.delivery_id = :delivery_id AND d.`remove` = 0 AND d.lot_items IS NOT NULL";
-        $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['delivery_id' => $delivery_id]);
-        $delivery = $stmt->fetch();
-        if (!$delivery) return [];
-
-        $lotItems = json_decode($delivery['lot_items'], true);
-        if (!is_array($lotItems)) return [];
-
-        $result = [];
-        foreach ($lotItems as $li) {
-            $lotId = $li['lot_id'] ?? 0;
-            $poiId = $li['poi_id'] ?? 0;
-            $deliveredQty = intval($li['qty'] ?? 0);
-
-            $backloadedStmt = self::getConnection()->prepare(
-                "SELECT COALESCE(SUM(b.quantity), 0) as total_backloaded
-                 FROM backloads b
-                 WHERE b.delivery_id = :delivery_id AND b.lot_id = :lot_id AND b.`remove` = 0"
-            );
-            $backloadedStmt->execute(['delivery_id' => $delivery_id, 'lot_id' => $lotId]);
-            $backloaded = intval($backloadedStmt->fetchColumn());
-
-            $available = $deliveredQty - $backloaded;
-
-            if ($available > 0) {
-                $result[] = [
-                    'lot_id' => $lotId,
-                    'poi_id' => $poiId,
-                    'lot_number' => $li['lot_number'] ?? '',
-                    'item_code' => $li['item_code'] ?? '',
-                    'item_description' => $li['item_description'] ?? '',
-                    'uom_conversion' => intval($li['actual_uom_conversion'] ?? $li['uom_conversion'] ?? 0),
-                    'item_uom' => $li['item_uom'] ?? 'PCS',
-                    'delivered_qty' => $deliveredQty,
-                    'already_backloaded' => $backloaded,
-                    'available_to_backload' => $available
-                ];
-            }
-        }
-        return $result;
+        return $this->backloadModel->getDeliveryLotsForBackload($delivery_id);
     }
 
     // ==================== INDEPENDENT FG PRODUCTION ====================
@@ -3100,8 +3211,22 @@ class WarehouseModel extends BaseModel {
                         'item_id' => $deduction['item_id'],
                         'lot_number' => $deduction['lot_number'],
                     ]);
-                // Guard: re-sync the group from history so quantities can never drift
-                $this->reconcileLotGroup($deduction['item_id'], $deduction['lot_number'], $conn);
+            }
+
+            // Purge lot rows emptied by this undo so they don't linger at 0 stock.
+            // removeLotRow hard-deletes unreferenced rows and soft-deletes rows still
+            // referenced by deliveries/backloads FKs or the deliveries.lot_items JSON.
+            $emptyStmt = $conn->prepare("SELECT lot_id FROM production_lots
+                    WHERE item_id = :item_id AND lot_number = :lot_number
+                      AND quantity_produced <= 0 AND `is_removed` = 0");
+            foreach ($lotDeductions as $deduction) {
+                $emptyStmt->execute([
+                    'item_id' => $deduction['item_id'],
+                    'lot_number' => $deduction['lot_number'],
+                ]);
+                foreach ($emptyStmt->fetchAll() as $empty) {
+                    $this->removeLotRow(intval($empty['lot_id']), $conn);
+                }
             }
 
             $conn->commit();
@@ -3162,8 +3287,10 @@ class WarehouseModel extends BaseModel {
             ? '1'
             : '(EXISTS (
                     SELECT 1 FROM purchase_order_items selected_poi
+                    JOIN items sip ON sip.item_id = selected_poi.item_id
                     WHERE selected_poi.po_id = ?
-                    AND selected_poi.item_id = COALESCE(i2.item_id, i.item_id)
+                    AND (selected_poi.item_id = COALESCE(i2.item_id, i.item_id)
+                         OR sip.item_code = COALESCE(i2.item_code, i.item_code))
                 ))';
         $sql = "SELECT COALESCE(i2.item_id, i.item_id) as item_id,
                 COALESCE(i2.item_code, i.item_code) as item_code,
@@ -3189,19 +3316,19 @@ class WarehouseModel extends BaseModel {
         $lots = $stmt->fetchAll();
         if (empty($lots)) return [];
 
-        $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries 
+        $deliveredStmt = $conn->prepare("SELECT delivery_id, lot_items FROM deliveries 
                 WHERE lot_items IS NOT NULL AND `remove` = 0
                 ORDER BY delivery_date ASC, delivery_id ASC");
         $deliveredStmt->execute();
-        // Delivered is keyed by (item_code, lot_number) — the immutable identity of a lot —
-        // not by internal lot_id, so availability can never be inflated by lot_id drift
         $jsonDelivered = [];
         while ($r = $deliveredStmt->fetch()) {
             $items = json_decode($r['lot_items'], true);
             if (!is_array($items)) continue;
             foreach ($items as $li) {
-                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
-                $jsonDelivered[$k] = ($jsonDelivered[$k] ?? 0) + intval($li['qty'] ?? 0);
+                if (isset($li['lot_id'])) {
+                    $lid = intval($li['lot_id']);
+                    $jsonDelivered[$lid] = ($jsonDelivered[$lid] ?? 0) + intval($li['qty'] ?? 0);
+                }
             }
         }
 
@@ -3214,26 +3341,16 @@ class WarehouseModel extends BaseModel {
         }
 
         $grouped = [];
-        // First pass: aggregate produced per (item, lot_number) group
-        $groupProduced = [];
-        $groupBackload = [];
         foreach ($lots as $lot) {
-            $iid = $lot['item_id'];
+            $lid = $lot['lot_id'];
+            $available = max(0, $lot['quantity_produced'] - ($jsonDelivered[$lid] ?? 0) + ($jsonBackloaded[$lid] ?? 0));
+            if ($available <= 0) continue;
+
+            $iid = intval($lot['item_id']);
             $ln = $lot['lot_number'];
-            $gk = $iid . '|' . $ln;
-            if (!isset($groupProduced[$gk])) {
-                $groupProduced[$gk] = 0;
-                $groupBackload[$gk] = 0;
-            }
-            $groupProduced[$gk] += intval($lot['quantity_produced']);
-            $groupBackload[$gk] += $jsonBackloaded[intval($lot['lot_id'])] ?? 0;
-        }
-        foreach ($lots as $lot) {
-            $iid = $lot['item_id'];
-            $ln = $lot['lot_number'];
-            $gk = $iid . '|' . $ln;
-            if (!isset($grouped[$iid])) {
-                $grouped[$iid] = [
+            $gkey = ($lot['item_code'] ?? '') !== '' ? strval($lot['item_code']) : strval($iid);
+            if (!isset($grouped[$gkey])) {
+                $grouped[$gkey] = [
                     'item_id' => $iid,
                     'item_code' => $lot['item_code'],
                     'item_description' => $lot['item_description'],
@@ -3241,17 +3358,15 @@ class WarehouseModel extends BaseModel {
                     'uom_conversion' => $lot['uom_conversion'] ?? null,
                     'lots' => [],
                 ];
+            } elseif ($iid < intval($grouped[$gkey]['item_id'])) {
+                $grouped[$gkey]['item_id'] = $iid;
             }
 
-            $deliveredKey = ($lot['item_code'] ?? '') . '|' . $ln;
-            $available = max(0, $groupProduced[$gk] - ($jsonDelivered[$deliveredKey] ?? 0) + $groupBackload[$gk]);
-            if ($available <= 0) continue;
-
-            $key = $iid . '_' . $ln;
-            if (!isset($grouped[$iid]['lots'][$key])) {
-                $grouped[$iid]['lots'][$key] = [
-                    'lot_id' => $lot['lot_id'],
-                    'lot_ids' => [$lot['lot_id']],
+            $key = $gkey . '_' . $ln;
+            if (!isset($grouped[$gkey]['lots'][$key])) {
+                $grouped[$gkey]['lots'][$key] = [
+                    'lot_id' => $lid,
+                    'lot_ids' => [$lid],
                     'lot_number' => $ln,
                     'available_quantity' => $available,
                     'po_id' => $lot['po_id'] ? intval($lot['po_id']) : null,
@@ -3261,15 +3376,14 @@ class WarehouseModel extends BaseModel {
                     'date_created' => $lot['date_created'],
                     'uom_conversion' => $lot['uom_conversion'] ?? null,
                     'in_selected_po' => (int)($lot['in_selected_po'] ?? 1),
-                    'sub_lots' => [['lot_id' => $lot['lot_id'], 'available' => $available]],
+                    'sub_lots' => [['lot_id' => $lid, 'available' => $available]],
                 ];
             } else {
-                $gl = &$grouped[$iid]['lots'][$key];
-                $gl['lot_ids'][] = $lot['lot_id'];
-                $gl['available_quantity'] = $available;
-                // Lot stays selectable when ANY of its stock rows belongs to the selected PO
-                $gl['in_selected_po'] = (int)(($gl['in_selected_po'] ?? 0) || (int)($lot['in_selected_po'] ?? 0));
-                $gl['sub_lots'][] = ['lot_id' => $lot['lot_id'], 'available' => $available];
+                $gl = &$grouped[$gkey]['lots'][$key];
+                $gl['lot_ids'][] = $lid;
+                $gl['available_quantity'] += $available;
+                $gl['in_selected_po'] = (int)((int)($gl['in_selected_po'] ?? 1) && (int)($lot['in_selected_po'] ?? 1));
+                $gl['sub_lots'][] = ['lot_id' => $lid, 'available' => $available];
             }
         }
 
@@ -3283,25 +3397,37 @@ class WarehouseModel extends BaseModel {
         unset($item);
 
         if ($selectedPoId !== null) {
-            $poiStmt = $conn->prepare("SELECT poi.item_id, poi.quantity, poi.delivered_quantity, i.uom_conversion
+            $poiStmt = $conn->prepare("SELECT poi.item_id, poi.quantity, poi.delivered_quantity, i.uom_conversion, i.item_code
                     FROM purchase_order_items poi
                     JOIN items i ON poi.item_id = i.item_id
                     WHERE poi.po_id = ?");
             $poiStmt->execute([$selectedPoId]);
             $poiFulfillment = [];
+            $poiFulfillmentByCode = [];
             while ($row = $poiStmt->fetch()) {
-                $poiFulfillment[intval($row['item_id'])] = [
+                $info = [
                     'quantity' => intval($row['quantity']),
                     'delivered_quantity' => intval($row['delivered_quantity']),
                     'uom_conversion' => $row['uom_conversion'] ? intval($row['uom_conversion']) : null,
                 ];
+                $poiFulfillment[intval($row['item_id'])] = $info;
+                $code = strval($row['item_code'] ?? '');
+                if ($code !== '') {
+                    if (!isset($poiFulfillmentByCode[$code])) {
+                        $poiFulfillmentByCode[$code] = $info;
+                    } else {
+                        $poiFulfillmentByCode[$code]['quantity'] += $info['quantity'];
+                        $poiFulfillmentByCode[$code]['delivered_quantity'] += $info['delivered_quantity'];
+                    }
+                }
             }
             foreach ($result as &$item) {
                 $iid = intval($item['item_id']);
-                if (isset($poiFulfillment[$iid])) {
-                    $item['po_quantity'] = $poiFulfillment[$iid]['quantity'];
-                    $item['po_delivered'] = $poiFulfillment[$iid]['delivered_quantity'];
-                    $item['po_uom_conversion'] = $poiFulfillment[$iid]['uom_conversion'];
+                $match = $poiFulfillmentByCode[strval($item['item_code'] ?? '')] ?? $poiFulfillment[$iid] ?? null;
+                if ($match !== null) {
+                    $item['po_quantity'] = $match['quantity'];
+                    $item['po_delivered'] = $match['delivered_quantity'];
+                    $item['po_uom_conversion'] = $match['uom_conversion'];
                 }
             }
             unset($item);
@@ -3353,182 +3479,7 @@ class WarehouseModel extends BaseModel {
         return $produced;
     }
 
-    // ==================== LOT RECONCILIATION (invariant guard) ====================
-
-    /**
-     * Re-syncs one (item_id, lot_number) group so it can never drift from production
-     * history (the source of truth). Called after every mutation that touches lot
-     * quantities: production edit, hard delete, undo, and new production entries.
-     *
-     * Guarantees:
-     *  - exactly one holder row carries the group total (no quantity multiplication)
-     *  - duplicates referenced by deliveries/backloads are kept active with qty 0
-     *  - unreferenced duplicates are removed
-     *  - runs with row locks (FOR UPDATE) so concurrent saves cannot double-write
-     */
-    public function reconcileLotGroup($item_id, $lot_number, $conn = null) {
-        $owns = false;
-        if (!$conn) {
-            $conn = self::getConnection();
-            $owns = true;
-            $conn->beginTransaction();
-        }
-        try {
-            $item_id = (int)$item_id;
-            if (!$item_id || $lot_number === null || trim($lot_number) === '') {
-                if ($owns) $conn->commit();
-                return;
-            }
-
-            // Source of truth
-            $histStmt = $conn->prepare("SELECT COALESCE(SUM(added_quantity), 0) FROM production_history
-                WHERE `is_removed` = 0 AND item_id = :item_id AND lot_number = :lot_number");
-            $histStmt->execute(['item_id' => $item_id, 'lot_number' => $lot_number]);
-            $total = (int)$histStmt->fetchColumn();
-
-            // Lock the group rows
-            $rowsStmt = $conn->prepare("SELECT lot_id, quantity_produced FROM production_lots
-                WHERE lot_number = :lot_number AND `is_removed` = 0
-                AND (item_id = :item_id OR poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))
-                ORDER BY date_created DESC, lot_id DESC
-                FOR UPDATE");
-            $rowsStmt->execute(['lot_number' => $lot_number, 'item_id' => $item_id, 'item_id2' => $item_id]);
-            $rows = $rowsStmt->fetchAll();
-
-            if (empty($rows)) {
-                if ($owns) $conn->commit();
-                return;
-            }
-
-            // Already consistent
-            $currentTotal = array_sum(array_map(fn($r) => (int)$r['quantity_produced'], $rows));
-            if (count($rows) === 1 && $currentTotal === $total) {
-                if ($owns) $conn->commit();
-                return;
-            }
-
-            // Holder: prefer a row referenced by deliveries/backloads, else the newest
-            $holder = null;
-            foreach ($rows as $row) {
-                $lid = (int)$row['lot_id'];
-                $refStmt = $conn->prepare("SELECT
-                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
-                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
-                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
-                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
-                if ((int)$refStmt->fetchColumn() > 0) { $holder = $row; break; }
-            }
-            if ($holder === null) $holder = $rows[0];
-
-            $conn->prepare("UPDATE production_lots SET quantity_produced = :qty WHERE lot_id = :lot_id")
-                ->execute(['qty' => $total, 'lot_id' => $holder['lot_id']]);
-
-            foreach ($rows as $row) {
-                if ((int)$row['lot_id'] === (int)$holder['lot_id']) continue;
-                $lid = (int)$row['lot_id'];
-                $refStmt = $conn->prepare("SELECT
-                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
-                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
-                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
-                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
-                if ((int)$refStmt->fetchColumn() === 0) {
-                    $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
-                        ->execute(['lot_id' => $lid]);
-                } else {
-                    $conn->prepare("UPDATE production_lots SET quantity_produced = 0 WHERE lot_id = :lot_id")
-                        ->execute(['lot_id' => $lid]);
-                }
-            }
-
-            if ($owns) $conn->commit();
-        } catch (\Exception $e) {
-            if ($owns && $conn->inTransaction()) $conn->rollBack();
-            throw $e;
-        }
-    }
-
     // ==================== FG INVENTORY ====================
-
-    // Consolidated available lots for a single item (used by the Admin DR edit modal).
-    // Availability excludes the delivery being edited so the current lot can be re-picked.
-    public function getLotChoicesForDeliveryEdit($item_id, $delivery_id = null) {
-        $conn = self::getConnection();
-        $sql = "SELECT pl.lot_id, pl.lot_number, pl.pcs_per_case, pl.quantity_produced, pl.lot_date,
-                       COALESCE(i2.item_id, i.item_id) as item_id,
-                       COALESCE(i2.item_code, i.item_code) as item_code,
-                       COALESCE(i2.item_description, i.item_description) as item_description,
-                       i.uom_conversion
-                FROM production_lots pl
-                LEFT JOIN purchase_order_items poi ON pl.poi_id = poi.poi_id
-                LEFT JOIN items i ON pl.item_id = i.item_id
-                LEFT JOIN items i2 ON poi.item_id = i2.item_id
-                WHERE pl.`is_removed` = 0 AND COALESCE(i2.item_id, i.item_id) = :item_id";
-        $stmt = $conn->prepare($sql);
-        $stmt->execute(['item_id' => $item_id]);
-        $rows = $stmt->fetchAll();
-        if (empty($rows)) return [];
-
-        $groups = [];
-        foreach ($rows as $row) {
-            $key = $row['lot_number'];
-            if (!isset($groups[$key])) {
-                $groups[$key] = [
-                    'lot_id' => intval($row['lot_id']),
-                    'lot_ids' => [intval($row['lot_id'])],
-                    'item_id' => intval($row['item_id']),
-                    'item_code' => $row['item_code'],
-                    'item_description' => $row['item_description'],
-                    'lot_number' => $row['lot_number'],
-                    'pcs_per_case' => $row['pcs_per_case'] !== null ? intval($row['pcs_per_case']) : null,
-                    'uom_conversion' => $row['uom_conversion'] !== null ? intval($row['uom_conversion']) : null,
-                    'quantity_produced' => 0,
-                    'lot_date' => $row['lot_date'],
-                ];
-            }
-            $groups[$key]['quantity_produced'] += intval($row['quantity_produced']);
-            $groups[$key]['lot_ids'][] = intval($row['lot_id']);
-            if ($row['lot_date'] && ($groups[$key]['lot_date'] === null || strtotime($row['lot_date']) < strtotime($groups[$key]['lot_date']))) {
-                $groups[$key]['lot_date'] = $row['lot_date'];
-            }
-        }
-
-        // Consumption from OTHER deliveries keyed by (item_code, lot_number) — the
-        // immutable lot identity — so delivered counting cannot drift from lot_id churn
-        $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
-        $deliveredStmt->execute(['delivery_id' => $delivery_id ?: 0]);
-        $consumed = [];
-        while ($r = $deliveredStmt->fetch()) {
-            $items = json_decode($r['lot_items'], true);
-            if (!is_array($items)) continue;
-            foreach ($items as $li) {
-                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
-                $consumed[$k] = ($consumed[$k] ?? 0) + intval($li['qty'] ?? 0);
-            }
-        }
-
-        $blStmt = $conn->prepare("SELECT lot_id, SUM(quantity) q FROM backloads WHERE `remove` = 0 GROUP BY lot_id");
-        $blStmt->execute();
-        $backloaded = [];
-        while ($b = $blStmt->fetch()) $backloaded[intval($b['lot_id'])] = intval($b['q']);
-
-        $result = [];
-        foreach ($groups as $key => &$group) {
-            $consumedKey = ($group['item_code'] ?? '') . '|' . $group['lot_number'];
-            $consumedQty = $consumed[$consumedKey] ?? 0;
-            $backQty = 0;
-            foreach ($group['lot_ids'] as $lid) $backQty += $backloaded[$lid] ?? 0;
-            $group['quantity_delivered'] = $consumedQty;
-            $group['available_quantity'] = max(0, $group['quantity_produced'] - $consumedQty + $backQty);
-            $result[] = $group;
-        }
-        unset($group);
-
-        usort($result, function($a, $b) {
-            $d = strtotime($b['lot_date'] ?? '') <=> strtotime($a['lot_date'] ?? '');
-            return $d !== 0 ? $d : strcmp($a['lot_number'], $b['lot_number']);
-        });
-        return $result;
-    }
 
     public function getFGInventory($filters = []) {
         $conn = self::getConnection();
@@ -3601,9 +3552,11 @@ class WarehouseModel extends BaseModel {
 
     public function getLotsByItemForInventory($item_id) {
         $conn = self::getConnection();
+        $iid = intval($item_id);
 
         $sql = "SELECT pl.lot_id, pl.lot_number, pl.pcs_per_case, pl.quantity_produced,
-                       pl.lot_date, pl.created_by, pl.item_id, pl.date_created,
+                       pl.lot_date, pl.created_by, pl.item_id,
+                       pl.lot_closed_manual,
                        u.full_name as created_by_name
                 FROM production_lots pl
                 LEFT JOIN users u ON pl.created_by = u.user_id
@@ -3623,79 +3576,4022 @@ class WarehouseModel extends BaseModel {
             $allBackloaded[intval($bl['lot_id'])] = intval($bl['total_backloaded']);
         }
 
-        // Consolidate to one row per (lot_number, pcs_per_case): same lot with the same case
-        // packing is a single entry; different packings (e.g. 24 pcs/cs) stay separate
-        $perLotQty = [];
-        foreach ($lots as $lot) {
-            $key = $lot['lot_number'] . '|' . ($lot['pcs_per_case'] ?? 'NULL');
-            if (!isset($perLotQty[$key])) $perLotQty[$key] = 0;
-            $perLotQty[$key] += intval($lot['quantity_produced']);
+        // LMR lot targets: lot = Released LMR header lot number for this item;
+        // target = line-item qty when line items exist, else header qty.
+        $targetStmt = $conn->prepare("
+            SELECT l.lot_number, MAX(COALESCE(li.total_qty, l.qty_ordered)) AS target_qty
+            FROM lmr_orders l
+            JOIN items ih ON ih.item_id = :iid1 AND ih.item_code = l.item_code AND ih.`remove` = 0
+            LEFT JOIN (
+                SELECT lmr_id, SUM(qty_ordered) AS total_qty
+                FROM lmr_order_items WHERE item_id = :iid2 GROUP BY lmr_id
+            ) li ON li.lmr_id = l.lmr_id
+            WHERE l.lmr_status = 'Released' AND TRIM(COALESCE(l.lot_number, '')) <> ''
+              AND (li.lmr_id IS NOT NULL OR EXISTS (SELECT 1 FROM lmr_order_items lx WHERE lx.lmr_id = l.lmr_id LIMIT 1) = 0)
+            GROUP BY l.lot_number
+        ");
+        $targetStmt->execute(['iid1' => $iid, 'iid2' => $iid]);
+
+        $producedStmt = $conn->prepare("
+            SELECT lot_number, SUM(added_quantity) AS produced
+            FROM production_history WHERE item_id = :iid3 AND is_removed = 0
+            GROUP BY lot_number
+        ");
+        $producedStmt->execute(['iid3' => $iid]);
+
+        $targets = [];
+        while ($tr = $targetStmt->fetch(\PDO::FETCH_ASSOC)) {
+            $targets[$tr['lot_number']] = [
+                'target_qty' => floatval($tr['target_qty']),
+                'produced' => 0.0,
+            ];
+        }
+        while ($pr = $producedStmt->fetch(\PDO::FETCH_ASSOC)) {
+            if (isset($targets[$pr['lot_number']])) {
+                $targets[$pr['lot_number']]['produced'] = floatval($pr['produced']);
+            }
         }
 
-        $merged = [];
-        foreach ($lots as $lot) {
-            $key = $lot['lot_number'] . '|' . ($lot['pcs_per_case'] ?? 'NULL');
-            if (isset($merged[$key])) {
-                $g = &$merged[$key];
-                $g['lot_ids'][] = intval($lot['lot_id']);
-                if (strtotime($lot['lot_date'] ?? '') < strtotime($g['lot_date'] ?? '')) {
-                    $g['lot_date'] = $lot['lot_date'];
-                    $g['created_by'] = $lot['created_by'];
-                    $g['created_by_name'] = $lot['created_by_name'];
-                }
-                continue;
-            }
-            $lot['lot_ids'] = [intval($lot['lot_id'])];
-            $lot['quantity_produced'] = $perLotQty[$key];
-            $merged[$key] = $lot;
-        }
-        unset($g);
-
-        $result = array_values($merged);
-        foreach ($result as &$lot) {
-            $delivered = 0;
-            $backloaded = 0;
-            foreach ($lot['lot_ids'] as $lid) {
-                $delivered += $allDelivered[$lid] ?? 0;
-                $backloaded += $allBackloaded[$lid] ?? 0;
-            }
+        foreach ($lots as &$lot) {
+            $lid = intval($lot['lot_id']);
+            $delivered = $allDelivered[$lid] ?? 0;
+            $backloaded = $allBackloaded[$lid] ?? 0;
             $lot['quantity_delivered'] = $delivered;
             $lot['available_balance'] = max(0, intval($lot['quantity_produced']) - $delivered + $backloaded);
-            // representative physical lot row for consuming deliveries
-            $lot['lot_id'] = $lot['lot_ids'][0];
+
+            $raw = isset($lot['lot_closed_manual']) ? $lot['lot_closed_manual'] : null;
+            $manual = ($raw === null || $raw === '')
+                ? null
+                : (intval($raw) === 1 ? 1 : 0);
+            $lot['manual_closed'] = $manual; // null = auto, 1 = manually closed, 0 = manually open
+
+            $lmrInfo = $targets[$lot['lot_number']] ?? null;
+            $autoClosed = false;
+            if ($lmrInfo !== null && $lmrInfo['target_qty'] > 0 && $lmrInfo['produced'] >= $lmrInfo['target_qty']) {
+                $autoClosed = true;
+            }
+            $lot['lmr_target_qty'] = $lmrInfo !== null ? $lmrInfo['target_qty'] : null;
+            $lot['lmr_produced_qty'] = $lmrInfo !== null ? $lmrInfo['produced'] : null;
+            $lot['lot_closed'] = $manual !== null ? ($manual === 1) : $autoClosed;
         }
         unset($lot);
+
+        return $lots;
+    }
+
+    /**
+     * Manually close / reopen every production_lots row of one item+lot group
+     * (tri-state override: 1 = manually closed, 0 = manually re-opened,
+     * NULL = automatic). Returns whether a row was changed. For LMR lots
+     * with no production rows yet, a zero-quantity stub group is created
+     * so the switch can keep its state.
+     */
+    public function setLotClosedManual($itemId, $lotNumber, $closed) {
+        $stmt = self::getConnection()->prepare("
+            UPDATE production_lots
+            SET lot_closed_manual = :flag, last_update = NOW()
+            WHERE item_id = :item_id AND lot_number = :lot_number AND is_removed = 0
+        ");
+        $stmt->execute([
+            'flag' => $closed ? 1 : 0,
+            'item_id' => intval($itemId),
+            'lot_number' => (string) $lotNumber,
+        ]);
+        if ($stmt->rowCount() > 0) {
+            return true;
+        }
+
+        $cnt = self::getConnection()->prepare("
+            SELECT COUNT(*) FROM production_lots
+            WHERE item_id = :item_id AND lot_number = :lot_number
+        ");
+        $cnt->execute(['item_id' => intval($itemId), 'lot_number' => (string) $lotNumber]);
+        if ((int) $cnt->fetchColumn() > 0) {
+            return false;
+        }
+
+        $ins = self::getConnection()->prepare("
+            INSERT INTO production_lots (item_id, lot_number, quantity_produced, pcs_per_case, lot_date, created_by)
+            VALUES (:item_id, :lot_number, 0, NULL, CURDATE(), :created_by)
+        ");
+        $ins->execute([
+            'item_id' => intval($itemId),
+            'lot_number' => (string) $lotNumber,
+            'created_by' => $_SESSION['user_id'] ?? null,
+        ]);
+
+        $stmt->execute([
+            'flag' => $closed ? 1 : 0,
+            'item_id' => intval($itemId),
+            'lot_number' => (string) $lotNumber,
+        ]);
+        return true;
+    }
+
+    /**
+     * Lots master list for the Production "Lots" tab — one row per
+     * (item, lot) production group, restricted to LMR-SOURCED lots only:
+     * the lot must map to a Released LMR record (job order + target).
+     * Legacy or manually typed lots without an LMR link are excluded.
+     *
+     * Columns: item info, job order (Released LMR reference), LMR target,
+     * total produced (production_history sum — the reconcile source of
+     * truth), delivered, available balance, and the manual closed override
+     * merged with the auto-close rule (produced >= target).
+     */
+    public function getAllProductionLots() {
+        $conn = self::getConnection();
+
+        // LMR records ARE the lot source: every Released LMR with a lot
+        // number shows up in the Lots tab immediately (produced 0, ready
+        // to use) — production entries only enrich the row afterwards.
+        $targStmt = $conn->prepare("
+            SELECT ih.item_id,
+                   MAX(ih.item_code) AS item_code,
+                   MAX(ih.item_description) AS item_description,
+                   MAX(ih.item_uom) AS item_uom,
+                   l.lot_number,
+                   GROUP_CONCAT(DISTINCT l.lmr_number SEPARATOR ', ') AS job_orders,
+                   MAX(COALESCE(li_sum.qty_sum, l.qty_ordered)) AS target_qty
+            FROM lmr_orders l
+            JOIN items ih ON ih.item_code = l.item_code AND ih.`remove` = 0
+            LEFT JOIN (
+                SELECT lmr_id, item_id, SUM(qty_ordered) AS qty_sum
+                FROM lmr_order_items
+                GROUP BY lmr_id, item_id
+            ) li_sum ON li_sum.lmr_id = l.lmr_id AND li_sum.item_id = ih.item_id
+            WHERE l.lmr_status = 'Released'
+              AND TRIM(COALESCE(l.lot_number, '')) <> ''
+            GROUP BY ih.item_id, l.lot_number
+            ORDER BY MAX(l.lmr_id) DESC
+        ");
+        $targStmt->execute();
+        $targets = [];
+        while ($r = $targStmt->fetch(\PDO::FETCH_ASSOC)) {
+            $key = intval($r['item_id']) . '|' . $r['lot_number'];
+            if (!isset($targets[$key])) {
+                $targets[$key] = [
+                    'item_id' => intval($r['item_id']),
+                    'lot_number' => $r['lot_number'],
+                    'item_code' => $r['item_code'],
+                    'item_description' => $r['item_description'],
+                    'item_uom' => $r['item_uom'],
+                    'job_order' => $r['job_orders'],
+                    'target_qty' => floatval($r['target_qty']),
+                ];
+            } elseif (floatval($r['target_qty']) > $targets[$key]['target_qty']) {
+                $targets[$key]['target_qty'] = floatval($r['target_qty']);
+            }
+        }
+
+        // Produced per (item, lot) — production_history is the reconcile
+        // source of truth; 0 when no production entry exists yet.
+        $produced = [];
+        $pStmt = $conn->prepare("
+            SELECT item_id, lot_number, SUM(added_quantity) AS produced
+            FROM production_history WHERE is_removed = 0
+            GROUP BY item_id, lot_number
+        ");
+        $pStmt->execute();
+        while ($p = $pStmt->fetch(\PDO::FETCH_ASSOC)) {
+            $produced[intval($p['item_id']) . '|' . $p['lot_number']] = floatval($p['produced']);
+        }
+
+        $allDelivered = $this->getLotDeliveries();
+
+        $blStmt = $conn->prepare("SELECT lot_id, SUM(quantity) as total_backloaded FROM backloads WHERE `remove` = 0 GROUP BY lot_id");
+        $blStmt->execute();
+        $allBackloaded = [];
+        while ($bl = $blStmt->fetch()) {
+            $allBackloaded[intval($bl['lot_id'])] = intval($bl['total_backloaded']);
+        }
+
+        // production_lots groups: pool qty, delivered/backload and manual
+        // close override — absent for not-yet-produced LMR lots.
+        $rows = $conn->prepare("
+            SELECT pl.item_id, pl.lot_number, MIN(pl.lot_date) AS lot_date,
+                   MAX(pl.lot_closed_manual) AS manual_flag, MAX(pl.last_update) AS last_update,
+                   SUM(pl.quantity_produced) AS lot_pool_qty
+            FROM production_lots pl
+            WHERE pl.is_removed = 0
+            GROUP BY pl.item_id, pl.lot_number
+            ORDER BY last_update DESC
+        ");
+        $rows->execute();
+        $lotGroups = [];
+        while ($g = $rows->fetch(\PDO::FETCH_ASSOC)) {
+            $lotGroups[intval($g['item_id']) . '|' . $g['lot_number']] = $g;
+        }
+
+        $idxStmt = $conn->prepare("
+            SELECT lot_id, item_id, lot_number
+            FROM production_lots
+            WHERE is_removed = 0
+        ");
+        $idxStmt->execute();
+        $deliveredByGroup = [];
+        $blByGroup = [];
+        while ($g = $idxStmt->fetch(\PDO::FETCH_ASSOC)) {
+            $key = intval($g['item_id']) . '|' . $g['lot_number'];
+            $deliveredByGroup[$key] = ($deliveredByGroup[$key] ?? 0)
+                + ($allDelivered[intval($g['lot_id'])] ?? 0);
+            $blByGroup[$key] = ($blByGroup[$key] ?? 0)
+                + ($allBackloaded[intval($g['lot_id'])] ?? 0);
+        }
+
+        $out = [];
+        foreach ($targets as $key => $gov) {
+            if ($gov['target_qty'] <= 0) {
+                continue;
+            }
+
+            $produced = floatval($produced[$key] ?? 0);
+            $group = $lotGroups[$key] ?? null;
+            $poolQty = $group !== null ? floatval($group['lot_pool_qty'] ?? 0) : $produced;
+            $delivered = $deliveredByGroup[$key] ?? 0;
+            $backloaded = $blByGroup[$key] ?? 0;
+
+            $flag = $group !== null ? $group['manual_flag'] : null;
+            $manual = ($flag === null || $flag === '') ? null : (intval($flag) === 1 ? 1 : 0);
+            $autoClosed = $produced >= $gov['target_qty'];
+
+            $out[] = [
+                'item_id' => $gov['item_id'],
+                'lot_number' => $gov['lot_number'],
+                'item_code' => $gov['item_code'],
+                'item_description' => $gov['item_description'],
+                'item_uom' => $gov['item_uom'],
+                'lot_date' => $group['lot_date'] ?? null,
+                'last_update' => $group['last_update'] ?? null,
+                'job_order' => $gov['job_order'],
+                'target_qty' => $gov['target_qty'],
+                'total_produced' => round($poolQty, 4),
+                'production_history_qty' => round($produced, 4),
+                'quantity_delivered' => $delivered,
+                'available_balance' => max(0, $poolQty - $delivered + $backloaded),
+                'manual_closed' => $manual,
+                'lot_closed' => $manual !== null ? ($manual === 1) : $autoClosed,
+            ];
+        }
+
+        return $out;
+    }
+
+    public function searchItems($query) {
+        return $this->catalogModel->searchItems($query);
+    }
+
+    // â”€â”€â”€ MRP Methods â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    public function getCustomersWithOpenPOs() {
+        $sql = "SELECT DISTINCT c.customer_id, c.customer_code, c.customer_name
+                FROM customers c
+                JOIN purchase_orders po ON c.customer_id = po.customer_id
+                WHERE c.`remove` = 0 AND c.status = 1
+                  AND po.delivered_quantity < po.total_quantity
+                  AND po.`remove` = 0
+                ORDER BY c.customer_code ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute();
+        return $stmt->fetchAll();
+    }
+
+    public function getActiveCustomersForMrp() {
+        $sql = "SELECT DISTINCT c.customer_id, c.customer_code, c.customer_name
+                FROM customers c
+                INNER JOIN fg_boms b ON b.customer_id = c.customer_id
+                WHERE c.`remove` = 0 AND c.status = 1
+                  AND b.status = 'active'
+                  AND EXISTS (
+                        SELECT 1 FROM items i
+                        WHERE i.item_id = b.fg_item_id
+                          AND i.`remove` = 0 AND i.status = 1
+                          AND i.item_type IN ('FG', 'SFG')
+                  )
+                ORDER BY c.customer_name ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute();
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * FGs and SFGs with an active BOM, optionally filtered to the customer
+     * assigned on the BOM header (fg_boms.customer_id).
+     *
+     * An FG may carry several active BOMs (multi-formulation), so the join is
+     * pinned to one row per item â€” the default BOM when flagged, otherwise the
+     * oldest active one â€” otherwise the dropdown would list the FG twice.
+     */
+    public function getFgsWithBomByCustomer($customerId = null) {
+        // Pick one BOM per FG inside the same filter as the outer query, so a
+        // customer-filtered view still resolves to a BOM of that customer.
+        $pickWhere = "status = 'active'";
+        $params = [];
+        if (!empty($customerId)) {
+            $pickWhere .= " AND customer_id = :cid";
+            $params['cid'] = $customerId;
+        }
+        $sql = "SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.customer_id,
+                       b.id AS bom_id, b.bom_code,
+                       b.batch_qty AS fill_volume, b.batch_uom AS uom,
+                       b.batch_unit_divisor, b.is_legacy_formula
+                FROM items i
+                INNER JOIN fg_boms b ON b.fg_item_id = i.item_id
+                INNER JOIN (
+                    SELECT fg_item_id,
+                           SUBSTRING_INDEX(GROUP_CONCAT(id ORDER BY is_default DESC, id ASC), ',', 1) AS pick_id
+                    FROM fg_boms
+                    WHERE {$pickWhere}
+                    GROUP BY fg_item_id
+                ) pick ON pick.pick_id = b.id AND pick.fg_item_id = i.item_id
+                WHERE i.`remove` = 0 AND i.status = 1
+                  AND i.item_type IN ('FG', 'SFG')
+                  AND b.status = 'active'";
+        if (!empty($customerId)) {
+            $sql .= " AND b.customer_id = :cid2";
+            $params['cid2'] = $customerId;
+        }
+        $sql .= " ORDER BY i.item_code ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * Active BOM header + FG identity for one finished good.
+     *
+     * $bomId pins the run to a specific formulation (Switch BOM); it is only
+     * honoured when it belongs to this FG and is active. Without it the BOM
+     * of the selected customer (when given) wins first, then the default BOM
+     * (fg_boms.is_default), falling back to the oldest active BOM.
+     */
+    public function getBomForFg($fgItemId, $bomId = null, $customerId = null) {
+        $select = "SELECT b.id AS bom_id, b.bom_code,
+                       b.batch_qty AS fill_volume, b.batch_uom AS uom,
+                       b.batch_unit_divisor, b.is_legacy_formula, b.is_default,
+                       b.customer_id AS bom_customer_id,
+                       i.item_id AS fg_item_id, i.item_code AS fg_code,
+                       i.item_description AS fg_name, i.item_uom,
+                       i.customer_id
+                FROM fg_boms b
+                INNER JOIN items i ON i.item_id = b.fg_item_id
+                WHERE b.fg_item_id = :fg_item_id
+                  AND b.status = 'active'
+                  AND i.`remove` = 0 AND i.status = 1";
+        $params = ['fg_item_id' => $fgItemId];
+
+        // Explicit choice (Switch BOM): honoured only while it still belongs to
+        // this FG. A stale id (another tab, back button, deleted BOM) must not
+        // blank the calculation â€” it falls through to the default resolution.
+        if (!empty($bomId)) {
+            $stmt = self::getConnection()->prepare($select . " AND b.id = :bom_id");
+            $params['bom_id'] = intval($bomId);
+            $stmt->execute($params);
+            $row = $stmt->fetch();
+            if ($row) {
+                return $row;
+            }
+            unset($params['bom_id']);
+        }
+
+        if (!empty($customerId)) {
+            $sql = $select . " ORDER BY (b.customer_id = :cid) DESC, b.is_default DESC, b.id ASC
+                    LIMIT 1";
+            $params['cid'] = intval($customerId);
+        } else {
+            $sql = $select . " ORDER BY b.is_default DESC, b.id ASC
+                    LIMIT 1";
+        }
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetch() ?: false;
+    }
+
+    /**
+     * All active BOMs for one FG/SFG â€” powers the MRP Sheet "Switch BOM" list.
+     * Ordered exactly like getBomForFg() resolves them (customer match first,
+     * then the default formulation), so boms[0] is what Calculate would use
+     * when no BOM is explicitly chosen.
+     */
+    public function getItemBoms($fgItemId, $customerId = null) {
+        $sql = "SELECT b.id AS bom_id, b.bom_code,
+                       b.batch_qty AS fill_volume, b.batch_uom AS uom,
+                       b.batch_unit_divisor, b.is_default, b.status, b.bom_type,
+                       b.created_at, b.customer_id,
+                       i.item_code AS fg_code, i.item_description AS fg_name,
+                       i.item_uom,
+                       (SELECT COUNT(*) FROM fg_bom_items bi WHERE bi.bom_id = b.id) AS component_count
+                FROM fg_boms b
+                INNER JOIN items i ON i.item_id = b.fg_item_id
+                WHERE b.fg_item_id = :fg_item_id
+                  AND b.status = 'active'
+                  AND i.`remove` = 0 AND i.status = 1";
+        $params = ['fg_item_id' => intval($fgItemId)];
+        if (!empty($customerId)) {
+            $sql .= " ORDER BY (b.customer_id = :cid) DESC, b.is_default DESC, b.id ASC";
+            $params['cid'] = intval($customerId);
+        } else {
+            $sql .= " ORDER BY b.is_default DESC, b.id ASC";
+        }
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    public function getOpenPOsByCustomer($customer_id) {
+        $sql = "SELECT po.*, c.customer_name
+                FROM purchase_orders po
+                JOIN customers c ON po.customer_id = c.customer_id
+                WHERE po.customer_id = :customer_id
+                  AND po.delivered_quantity < po.total_quantity
+                  AND po.`remove` = 0
+                  AND po.status NOT IN ('delivered', 'rejected')
+                  AND po.completed_at IS NULL
+                ORDER BY po.customer_po_date DESC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['customer_id' => $customer_id]);
+        return $stmt->fetchAll();
+    }
+
+    public function getPOItemsWithBOM($po_id) {
+        $sql = "SELECT poi.poi_id, poi.quantity, poi.item_uom, poi.item_id,
+                       i.item_code, i.item_description,
+                       b.id AS bom_id, b.bom_code, b.batch_qty, b.batch_uom,
+                       b.batch_qty AS fill_volume, b.batch_uom AS uom,
+                       b.batch_unit_divisor, b.is_legacy_formula, b.is_default
+                FROM purchase_order_items poi
+                JOIN items i ON poi.item_id = i.item_id AND i.`remove` = 0
+                LEFT JOIN fg_boms b ON b.fg_item_id = poi.item_id
+                WHERE poi.po_id = :po_id
+                ORDER BY i.item_code ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['po_id' => $po_id]);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * Physical SOH/allocated per BOM component, summed across ALL sites.
+     *
+     * Single source of truth shared by the LMR Entry modal, MRP sheet, LMR
+     * release validation and LMR printing, so every screen reports the exact
+     * same figure regardless of which site row QC/receiving wrote stock to.
+     * view_inventory_status is COALESCE(SUM(qty_on_hand),0) per item over
+     * inventory_balances â€” equivalent to the raw COALESCE(SUM(...)) query.
+     */
+    public function getBOMComponentsWithStock($bom_ids) {
+        if (empty($bom_ids)) return [];
+        $placeholders = implode(',', array_fill(0, count($bom_ids), '?'));
+
+        $sql = "SELECT bi.bom_id, bi.item_id AS component_item_id, bi.dosage_rate, bi.wastage_allowance_pct,
+                       bi.phase_code, i.item_type,
+                       i.item_code, i.item_description, i.item_uom,
+                       COALESCE(NULLIF(bi.uom, ''), i.item_uom) AS display_uom,
+                       COALESCE(v.total_soh, 0) AS soh,
+                       COALESCE(v.total_allocated, 0) AS allocated,
+                       COALESCE(v.available_stock, 0) AS available_stock
+                FROM fg_bom_items bi
+                JOIN items i ON bi.item_id = i.item_id AND i.`remove` = 0
+                LEFT JOIN view_inventory_status v ON v.item_id = bi.item_id
+                WHERE bi.bom_id IN ({$placeholders})
+                ORDER BY bi.bom_id, bi.phase_code ASC, bi.id ASC";
+
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($bom_ids);
+        return $stmt->fetchAll();
+    }
+
+    public function getPendingAllocationsAcrossPOs($exclude_poi_ids, $ingredient_item_ids) {
+        if (empty($ingredient_item_ids)) return [];
+        $placeholders = implode(',', array_fill(0, count($ingredient_item_ids), '?'));
+        // Legacy BOMs: (qty / batch_qty) * dosage * wastage
+        // New BOMs:    RM â†’ (qty * fill_volume / divisor) * dosage% ; others â†’ qty * dosage ; both * wastage
+        $sql = "SELECT bi.item_id AS component_item_id,
+                       SUM(
+                           CASE
+                               WHEN b.is_legacy_formula = 1 THEN
+                                   (poi.quantity / b.batch_qty) * bi.dosage_rate
+                               WHEN i.item_type = 'RM' THEN
+                                   (poi.quantity * b.batch_qty /
+                                       CASE WHEN b.batch_unit_divisor > 0 THEN b.batch_unit_divisor ELSE 1000 END
+                                   ) * (bi.dosage_rate / 100)
+                               ELSE
+                                   poi.quantity * bi.dosage_rate
+                           END
+                           * (1 + bi.wastage_allowance_pct / 100)
+                       ) AS total_pending
+                FROM purchase_order_items poi
+                JOIN fg_boms b ON b.fg_item_id = poi.item_id
+                JOIN fg_bom_items bi ON bi.bom_id = b.id
+                JOIN items i ON bi.item_id = i.item_id
+                JOIN purchase_orders po ON poi.po_id = po.po_id
+                WHERE po.delivered_quantity < po.total_quantity
+                  AND po.`remove` = 0
+                  AND bi.item_id IN ({$placeholders})";
+        $params = $ingredient_item_ids;
+        if (!empty($exclude_poi_ids)) {
+            $exPlaceholders = implode(',', array_fill(0, count($exclude_poi_ids), '?'));
+            $sql .= " AND poi.poi_id NOT IN ({$exPlaceholders})";
+            $params = array_merge($params, $exclude_poi_ids);
+        }
+        $sql .= " GROUP BY bi.item_id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        $result = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $result[$row['component_item_id']] = $row['total_pending'];
+        }
+        return $result;
+    }
+
+    // â”€â”€â”€ BOM Lookup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    /**
+     * BOM header used by LMR / production flows. Multi-BOM: resolves to the
+     * active default formulation (oldest active BOM as fallback), matching
+     * what the MRP Sheet picks when no BOM is chosen explicitly.
+     */
+    public function hasBOM($item_id) {
+        $sql = "SELECT id, bom_code, batch_qty, batch_uom,
+                       batch_qty AS fill_volume, batch_uom AS uom,
+                       batch_unit_divisor, is_legacy_formula, is_default
+                FROM fg_boms
+                WHERE fg_item_id = :item_id
+                ORDER BY (status = 'active') DESC, is_default DESC, id ASC
+                LIMIT 1";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['item_id' => $item_id]);
+        return $stmt->fetch() ?: false;
+    }
+
+    public function getBomByCode($bomCode) {
+        $sql = "SELECT b.id, b.bom_code, b.batch_qty, b.batch_uom,
+                       b.batch_qty AS fill_volume, b.batch_uom AS uom,
+                       b.batch_unit_divisor, b.is_legacy_formula,
+                       b.fg_item_id,
+                       i.item_code AS fg_code, i.item_description AS fg_name
+                FROM fg_boms b
+                JOIN items i ON b.fg_item_id = i.item_id AND i.`remove` = 0
+                WHERE b.bom_code = :bom_code
+                LIMIT 1";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['bom_code' => $bomCode]);
+        return $stmt->fetch() ?: false;
+    }
+
+    // â”€â”€â”€ Procurement PO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    public function getSupplierOrdersFiltered($filters = []) {
+        $where = ["so.`remove` = 0"];
+        $params = [];
+
+        if (!empty($filters['status'])) {
+            $where[] = "so.status = :status";
+            $params['status'] = $filters['status'];
+        }
+        if (!empty($filters['supplier_name'])) {
+            $where[] = "so.supplier_name LIKE :supplier_name";
+            $params['supplier_name'] = '%' . $filters['supplier_name'] . '%';
+        }
+        if (!empty($filters['search'])) {
+            $where[] = "(so.supplier_name LIKE :search1 OR i.item_code LIKE :search2 OR i.item_description LIKE :search3 OR so.po_ref LIKE :search4 OR so.remarks LIKE :search5)";
+            $params['search1'] = '%' . $filters['search'] . '%';
+            $params['search2'] = $params['search1'];
+            $params['search3'] = $params['search1'];
+            $params['search4'] = $params['search1'];
+            $params['search5'] = $params['search1'];
+        }
+
+        $whereSql = implode(' AND ', $where);
+        // PO Ref is the explicit po_ref entered by procurement (New/Process
+        // modal); '-' until one is provided. Never customer_po_number, never
+        // auto-generated internal ids.
+        $sql = "SELECT so.*, i.item_code, i.item_description, i.item_type,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.full_name AS created_by_name,
+                       CASE WHEN so.po_ref IS NOT NULL AND TRIM(so.po_ref) <> ''
+                            THEN TRIM(so.po_ref)
+                            ELSE '-'
+                       END AS po_ref_display
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                WHERE {$whereSql}
+                ORDER BY so.date_created DESC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    public function getSupplierOrderById($id) {
+        $sql = "SELECT so.*, i.item_code, i.item_description, i.item_type,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                WHERE so.supplier_order_id = :id AND so.`remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->fetch() ?: false;
+    }
+
+    public function createSupplierOrder($data) {
+        $status = $data['status'] ?? 'pending';
+        $poId = $data['po_id'] ?? null;
+        $uom = $data['uom'] ?? null;
+        $mrpRunId = isset($data['mrp_run_id']) ? intval($data['mrp_run_id']) : null;
+        $mrpRef = $data['mrp_ref'] ?? null;
+        if ($uom === null || $uom === '') {
+            $uomStmt = self::getConnection()->prepare("SELECT item_uom FROM items WHERE item_id = ?");
+            $uomStmt->execute([$data['item_id']]);
+            $uom = $uomStmt->fetchColumn() ?: null;
+        }
+        $sql = "INSERT INTO supplier_orders (supplier_name, item_id, quantity, uom, unit_cost, order_date, expected_date, remarks, created_by, status, po_id, mrp_run_id, mrp_ref)
+                VALUES (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date, :remarks, :created_by, :status, :po_id, :mrp_run_id, :mrp_ref)";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute([
+            'supplier_name' => $data['supplier_name'],
+            'item_id' => $data['item_id'],
+            'quantity' => $data['quantity'],
+            'uom' => $uom,
+            'unit_cost' => $data['unit_cost'],
+            'order_date' => $data['order_date'],
+            'expected_date' => $data['expected_date'],
+            'remarks' => $data['remarks'],
+            'created_by' => $data['created_by'],
+            'status' => $status,
+            'po_id' => $poId,
+            'mrp_run_id' => $mrpRunId,
+            'mrp_ref' => $mrpRef,
+        ]);
+        return self::getConnection()->lastInsertId();
+    }
+
+    public function cancelSupplierOrder($id) {
+        $sql = "UPDATE supplier_orders SET status = 'cancelled' WHERE supplier_order_id = :id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deleteSupplierOrder($id) {
+        $sql = "UPDATE supplier_orders SET `remove` = 1 WHERE supplier_order_id = :id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Pending PO / RR per item â€” the informational "PENDING PO / RR" column on
+     * the MRP sheet and snapshot history. Never part of the LACKING netting
+     * (Lacking = max(0, Required - max(0, SOH - Allocated))).
+     *
+     * Item matching is by the items FK (item_id), never by item_code strings:
+     * supplier_orders has no item_code column, so a requisition can only ever
+     * count against the exact item row it references â€” a line for PM00097
+     * sums only PM00097's requisitions; dummy/orphan codes cannot leak in.
+     *
+     * Statuses mirror the Purchasing PO tabs (purchasingStatusTabSet) and only
+     * cover open, non-fulfilled quantities; terminal states (received,
+     * cancelled, rejected, completed) and remove = 1 rows never count:
+     *   1. Open Requested requisitions (MRP- or procurement-generated) at
+     *      their remaining quantity (quantity - received_qty) â€” each MRP run
+     *      keeps its own distinct row, so re-runs see what is already queued.
+     *   2. Open supplier order remainders (ordered, not yet received):
+     *      status in pending / processed / partially_received / For Inspection.
+     *   3. Received-but-not-yet-passed-QC stock sitting in the inspection hold
+     *      bucket (inventory_balances.qty_for_inspect) â€” not counted in SOH.
+     */
+    public function getPendingPoRrForItems($item_ids) {
+        if (empty($item_ids)) return [];
+        $placeholders = implode(',', array_fill(0, count($item_ids), '?'));
+        $conn = self::getConnection();
+
+        $result = [];
+        foreach ($item_ids as $id) {
+            $result[intval($id)] = 0.0;
+        }
+
+        $sql = "SELECT item_id, SUM(GREATEST(quantity - COALESCE(received_qty, 0), 0)) AS open_qty
+                FROM supplier_orders
+                WHERE `remove` = 0
+                  AND status IN ('pending', 'processed', 'partially_received', 'For Inspection')
+                  AND item_id IN ({$placeholders})
+                GROUP BY item_id";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(array_map('intval', $item_ids));
+        foreach ($stmt->fetchAll() as $row) {
+            $result[intval($row['item_id'])] += floatval($row['open_qty']);
+        }
+
+        $sql = "SELECT item_id, SUM(GREATEST(qty_for_inspect, 0)) AS inspect_qty
+                FROM inventory_balances
+                WHERE qty_for_inspect > 0
+                  AND item_id IN ({$placeholders})
+                GROUP BY item_id";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(array_map('intval', $item_ids));
+        foreach ($stmt->fetchAll() as $row) {
+            $result[intval($row['item_id'])] += floatval($row['inspect_qty']);
+        }
+
+        // Open requisitions count at their unfulfilled remainder only â€” same
+        // formula as the open-PO branch, so a Requested row that already
+        // received part of its quantity never overstates PENDING PO / RR.
+        $sql = "SELECT item_id, SUM(GREATEST(quantity - COALESCE(received_qty, 0), 0)) AS requested_qty
+                FROM supplier_orders
+                WHERE `remove` = 0
+                  AND status = 'requested'
+                  AND item_id IN ({$placeholders})
+                GROUP BY item_id";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(array_map('intval', $item_ids));
+        foreach ($stmt->fetchAll() as $row) {
+            $result[intval($row['item_id'])] += floatval($row['requested_qty']);
+        }
 
         return $result;
     }
 
-public function searchItems($query) {
-        $sql = "SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.uom_conversion
-                FROM items i
-                WHERE i.`remove` = 0 AND i.status = 1
-                AND (i.item_code LIKE :q1 OR i.item_description LIKE :q2)
-                                AND i.item_id = (
-                                        SELECT i2.item_id
-                                        FROM items i2
-                                        WHERE i2.item_code = i.item_code
-                                            AND i2.`remove` = 0
-                                            AND i2.status = 1
-                                        ORDER BY (
-                                                SELECT COUNT(*)
-                                                FROM production_lots pl2
-                                                WHERE pl2.item_id = i2.item_id AND pl2.is_removed = 0
-                                        ) DESC, i2.item_id ASC
-                                        LIMIT 1
-                                )
-                ORDER BY i.item_code ASC,
-                    CASE WHEN EXISTS (
-                        SELECT 1 FROM production_lots pl
-                        WHERE pl.item_id = i.item_id AND pl.is_removed = 0
-                    ) THEN 0 ELSE 1 END,
-                    i.item_id ASC
-                LIMIT 20";
+    public function getPendingSupplierOrdersForItems($item_ids, $exclude_po_id = null) {
+        if (empty($item_ids)) return [];
+        $namedParams = [];
+        $itemPlaceholders = [];
+        foreach ($item_ids as $idx => $id) {
+            $key = ':item_' . $idx;
+            $itemPlaceholders[] = $key;
+            $namedParams[$key] = $id;
+        }
+        $itemList = implode(',', $itemPlaceholders);
+        $sql = "SELECT item_id, SUM(quantity - received_qty) AS pending_supplier_qty
+                FROM supplier_orders
+                WHERE status = 'pending' AND `remove` = 0
+                  AND item_id IN ({$itemList})";
+        if ($exclude_po_id !== null) {
+            $sql .= " AND (po_id IS NULL OR po_id != :exclude_po_id)";
+            $namedParams[':exclude_po_id'] = $exclude_po_id;
+        }
+        $sql .= " GROUP BY item_id";
         $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute(['q1' => "%{$query}%", 'q2' => "%{$query}%"]);
+        $stmt->execute($namedParams);
+        $result = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $result[$row['item_id']] = $row['pending_supplier_qty'];
+        }
+        return $result;
+    }
+
+    /**
+     * Oldest open Requested line per item (legacy callers only need existence).
+     * MIN(supplier_order_id) keeps the pick deterministic when several rows are open.
+     */
+    public function getExistingRequestedOrders($item_ids) {
+        if (empty($item_ids)) return [];
+        $placeholders = implode(',', array_fill(0, count($item_ids), '?'));
+        $sql = "SELECT item_id, MIN(supplier_order_id) AS supplier_order_id
+                FROM supplier_orders
+                WHERE status = 'requested' AND `remove` = 0
+                  AND item_id IN ({$placeholders})
+                GROUP BY item_id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($item_ids);
+        $result = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $result[$row['item_id']] = $row['supplier_order_id'];
+        }
+        return $result;
+    }
+
+    public function processSupplierOrder($id, $data) {
+        $sql = "UPDATE supplier_orders
+                SET supplier_name = :supplier_name,
+                    quantity = :quantity,
+                    unit_cost = :unit_cost,
+                    order_date = :order_date,
+                    expected_date = :expected_date,
+                    remarks = :remarks,
+                    po_id = :po_id,
+                    status = 'pending'
+                WHERE supplier_order_id = :id AND status = 'requested'";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute([
+            'supplier_name' => $data['supplier_name'],
+            'quantity' => $data['quantity'],
+            'unit_cost' => $data['unit_cost'],
+            'order_date' => $data['order_date'],
+            'expected_date' => $data['expected_date'],
+            'remarks' => $data['remarks'],
+            'po_id' => $data['po_id'] ?? null,
+            'id' => $id
+        ]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function batchProcessSupplierOrders($ids, $data) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+
+            $checkSql = "SELECT supplier_order_id, status FROM supplier_orders
+                         WHERE supplier_order_id IN ({$placeholders}) AND `remove` = 0";
+            $checkStmt = $conn->prepare($checkSql);
+            $checkStmt->execute($ids);
+            $rows = $checkStmt->fetchAll();
+
+            if (count($rows) !== count($ids)) {
+                $conn->rollBack();
+                throw new \RuntimeException('One or more selected orders were not found or have been deleted.');
+            }
+
+            foreach ($rows as $row) {
+                if ($row['status'] !== 'requested') {
+                    $conn->rollBack();
+                    throw new \RuntimeException("Order #{$row['supplier_order_id']} is no longer in Requested status. Please refresh and try again.");
+                }
+            }
+
+            $updateSql = "UPDATE supplier_orders
+                          SET supplier_name = :supplier_name,
+                              unit_cost = :unit_cost,
+                              order_date = :order_date,
+                              expected_date = :expected_date,
+                              status = 'pending'
+                          WHERE supplier_order_id IN ({$placeholders})";
+            $params = [
+                'supplier_name' => $data['supplier_name'],
+                'unit_cost' => $data['unit_cost'],
+                'order_date' => $data['order_date'],
+                'expected_date' => $data['expected_date'],
+            ];
+            foreach ($ids as $idx => $id) {
+                $params[":id_{$idx}"] = $id;
+            }
+            $stmt = $conn->prepare($updateSql);
+            $stmt->execute($params);
+
+            $conn->commit();
+            return $stmt->rowCount();
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // â”€â”€â”€ Purchasing PO (renamed from Procurement PO) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    /**
+     * Status sets behind the Purchasing PO filter tabs.
+     * Returns null = no status restriction (All Orders).
+     * A concrete $filters['status'] always wins over the tab.
+     */
+    private function purchasingStatusTabSet($tab) {
+        switch ((string) $tab) {
+            case 'requested':
+                return ['requested'];
+            case 'approval':
+                return ['pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval'];
+            case 'active':
+                return ['pending', 'processed', 'partially_received', 'For Inspection'];
+            case 'history':
+                return ['received', 'cancelled', 'rejected', 'completed'];
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * Per-tab row counts for the Purchasing PO status tabs.
+     */
+    public function getPurchasingTabCounts() {
+        // Same visibility predicate as getPurchasingPoFiltered() — tab badges
+        // must match the rows the Purchasing PO tables actually render
+        // (born MRP run-gate requisitions are hidden from both).
+        $sql = "SELECT status, COUNT(*) AS c FROM supplier_orders
+                WHERE `remove` = 0
+                  AND (status NOT IN ('pending_sysadmin_approval', 'pending_qc_approval')
+                       AND (status <> 'pending_whse_approval' OR po_group_id IS NOT NULL))
+                GROUP BY status";
+        $byStatus = [];
+        $all = 0;
+        foreach (self::getConnection()->query($sql)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $byStatus[$row['status']] = (int) $row['c'];
+            $all += (int) $row['c'];
+        }
+        $sumOf = function (array $set) use ($byStatus) {
+            $total = 0;
+            foreach ($set as $status) {
+                $total += $byStatus[$status] ?? 0;
+            }
+            return $total;
+        };
+        return [
+            'all' => $all,
+            'requested' => $sumOf($this->purchasingStatusTabSet('requested')),
+            'approval' => $sumOf($this->purchasingStatusTabSet('approval')),
+            'active' => $sumOf($this->purchasingStatusTabSet('active')),
+            'history' => $sumOf($this->purchasingStatusTabSet('history')),
+        ];
+    }
+
+    public function getPurchasingPoFiltered($filters = []) {
+        $where = ["so.`remove` = 0"];
+        $params = [];
+
+        // MRP / Purchasing PO separation: the Purchasing PO tables show only
+        // procurement's PO work (requested → processed → receiving/history).
+        // Born MRP requisitions sitting at the RUN gates — pending_whse without
+        // a po_group_id (not yet processed), pending_sysadmin, pending_qc —
+        // belong to the MRP Approval pages and are hidden here.
+        $where[] = "(so.status NOT IN ('pending_sysadmin_approval', 'pending_qc_approval')
+                     AND (so.status <> 'pending_whse_approval' OR so.po_group_id IS NOT NULL))";
+
+        // Exact status (dropdown) overrides the tab group.
+        if (!empty($filters['status']) && $filters['status'] !== 'all') {
+            $statuses = [$filters['status']];
+        } else {
+            $statuses = $this->purchasingStatusTabSet($filters['tab'] ?? '');
+        }
+        if ($statuses !== null) {
+            $placeholders = [];
+            foreach ($statuses as $i => $status) {
+                $placeholders[] = ":st{$i}";
+                $params["st{$i}"] = $status;
+            }
+            $where[] = 'so.status IN (' . implode(', ', $placeholders) . ')';
+        }
+        if (!empty($filters['supplier_name'])) {
+            $where[] = "so.supplier_name LIKE :supplier_name";
+            $params['supplier_name'] = '%' . $filters['supplier_name'] . '%';
+        }
+        if (!empty($filters['search'])) {
+            $where[] = "(so.supplier_name LIKE :search1 OR i.item_code LIKE :search2 OR i.item_description LIKE :search3 OR so.po_ref LIKE :search4 OR so.remarks LIKE :search5)";
+            $params['search1'] = '%' . $filters['search'] . '%';
+            $params['search2'] = $params['search1'];
+            $params['search3'] = $params['search1'];
+            $params['search4'] = $params['search1'];
+            $params['search5'] = $params['search1'];
+        }
+
+        $whereSql = implode(' AND ', $where);
+        // PO Ref is the explicit po_ref entered by procurement; '-' when empty.
+        // Grouped cart lines sort together via po_group_id.
+        $sql = "SELECT so.*, i.item_code, i.item_description, i.item_type,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.full_name AS created_by_name,
+                       CASE WHEN so.po_ref IS NOT NULL AND TRIM(so.po_ref) <> ''
+                            THEN TRIM(so.po_ref)
+                            ELSE '-'
+                       END AS po_ref_display
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                WHERE {$whereSql}
+                ORDER BY so.date_created DESC, COALESCE(so.po_group_id, so.supplier_order_id) DESC, so.supplier_order_id ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
         return $stmt->fetchAll();
     }
+
+    public function getPurchasingPoById($id) {
+        $sql = "SELECT so.*, i.item_code, i.item_description, i.item_type,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.full_name AS created_by_name,
+                       ru.full_name AS received_by_name
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                LEFT JOIN users u ON u.user_id = so.created_by
+                LEFT JOIN users ru ON ru.user_id = so.received_by
+                WHERE so.supplier_order_id = :id AND so.`remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->fetch() ?: false;
+    }
+
+    /**
+     * All live supplier_order lines for a set of MRP runs — used by the
+     * Purchasing PO list so a Source group's View/Process modals can show
+     * every line of the run, even when a status tab filters some out.
+     * Returns [mrp_run_id => [line, ...]] ordered by line id.
+     */
+    public function getSupplierOrdersByRuns($runIds) {
+        $runIds = array_values(array_filter(array_map('intval', (array) $runIds)));
+        if (!count($runIds)) {
+            return [];
+        }
+        $placeholders = implode(', ', array_fill(0, count($runIds), '?'));
+        $stmt = self::getConnection()->prepare(
+            "SELECT so.*, i.item_code, i.item_description,
+                    COALESCE(so.uom,
+                        (SELECT bi.uom FROM fg_bom_items bi
+                         JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                         WHERE bi.item_id = so.item_id
+                           AND bi.uom IS NOT NULL AND bi.uom <> ''
+                         ORDER BY bi.id DESC LIMIT 1),
+                        i.item_uom) AS item_uom
+             FROM supplier_orders so
+             JOIN items i ON so.item_id = i.item_id
+             WHERE so.mrp_run_id IN ({$placeholders}) AND so.`remove` = 0
+             ORDER BY so.supplier_order_id ASC"
+        );
+        $stmt->execute($runIds);
+        $byRun = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $byRun[(int) $row['mrp_run_id']][] = $row;
+        }
+        return $byRun;
+    }
+
+    public function getPoFullDetails($id) {
+        $conn = self::getConnection();
+        $po = $this->getPurchasingPoById($id);
+        if (!$po) {
+            return false;
+        }
+
+        $batchStmt = $conn->prepare(
+            "SELECT ri.id, ri.po_ref, ri.ordered_qty, ri.received_qty, ri.passed_qty, ri.rejected_qty,
+                    ri.lot_number, ri.expiry_date, ri.dr_invoice_no, ri.received_date, ri.received_by,
+                    ru.full_name AS received_by_name,
+                    ri.remarks, ri.qc_status, ri.inspected_by, ri.inspected_at
+             FROM receiving_items ri
+             LEFT JOIN users ru ON ru.user_id = ri.received_by
+             WHERE ri.supplier_order_id = :id
+             ORDER BY ri.received_date DESC, ri.id DESC"
+        );
+        $batchStmt->execute(['id' => $id]);
+        $batches = $batchStmt->fetchAll(\PDO::FETCH_ASSOC);
+
+        $inspections = [];
+        if ($batches) {
+            $riIds = array_map('intval', array_column($batches, 'id'));
+            $insStmt = $conn->prepare(
+                "SELECT qi.receiving_item_id, qi.decision, qi.passed_qty, qi.rejected_qty,
+                        qi.inspector_name, qi.remarks, qi.inspected_at
+                 FROM qc_inspections qi
+                 WHERE qi.receiving_item_id IN (" . implode(', ', $riIds) . ")
+                 ORDER BY qi.inspected_at DESC, qi.inspection_id DESC"
+            );
+            $insStmt->execute();
+            foreach ($insStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $key = (int) $row['receiving_item_id'];
+                if (!isset($inspections[$key])) {
+                    $inspections[$key] = $row;
+                }
+            }
+        }
+
+        foreach ($batches as &$batch) {
+            $riId = (int) $batch['id'];
+            $qc = $inspections[$riId] ?? null;
+            $batch['qc_decision'] = $qc['decision'] ?? (strtoupper((string) ($batch['qc_status'] ?? '')) ?: null);
+            $batch['inspector_name'] = $qc['inspector_name'] ?? null;
+            $batch['qc_remarks'] = $qc['remarks'] ?? null;
+            $batch['qc_date'] = $qc['inspected_at'] ?? ($batch['inspected_at'] ?? null);
+            $batch['received_date'] = $batch['received_date'] ? date('m/d/Y', strtotime($batch['received_date'])) : null;
+            $batch['qc_date'] = $batch['qc_date'] ? date('m/d/Y H:i', strtotime($batch['qc_date'])) : null;
+            $batch['dr_invoice_no'] = trim((string) ($batch['dr_invoice_no'] ?? ''));
+            $batch['received_qty'] = rtrim(rtrim(number_format(floatval($batch['received_qty'] ?? 0), 4), '0'), '.');
+            $batch['ordered_qty'] = rtrim(rtrim(number_format(floatval($batch['ordered_qty'] ?? 0), 4), '0'), '.');
+            $batch['passed_qty'] = rtrim(rtrim(number_format(floatval($batch['passed_qty'] ?? 0), 4), '0'), '.');
+            $batch['rejected_qty'] = rtrim(rtrim(number_format(floatval($batch['rejected_qty'] ?? 0), 4), '0'), '.');
+        }
+        unset($batch);
+
+        $latest = $batches[0] ?? null;
+        $uom = (string) ($po['item_uom'] ?? '');
+        $qty = floatval($po['quantity'] ?? 0);
+        $recvTotal = floatval($po['received_qty'] ?? 0);
+
+        $receivingNotes = null;
+        if ($latest) {
+            $noteParts = [trim((string) ($latest['remarks'] ?? ''))];
+            // QC inspection overwrites receiving_items.remarks, so rebuild the
+            // lot/expiry staging note when the original receipt note is gone.
+            if ($noteParts[0] === '' && !empty($latest['lot_number'])) {
+                $rebuilt = 'Lot: ' . $latest['lot_number'];
+                if (!empty($latest['expiry_date'])) {
+                    $rebuilt .= ' | Expiry: ' . $latest['expiry_date'];
+                }
+                $noteParts[0] = $rebuilt;
+            }
+            $receivingNotes = $noteParts[0] !== '' ? $noteParts[0] : null;
+        }
+
+        return [
+            'po_ref' => trim((string) ($po['po_ref'] ?? '')) ?: null,
+            'supplier_name' => $po['supplier_name'] ?? null,
+            'item_code' => $po['item_code'] ?? null,
+            'description' => $po['item_description'] ?? null,
+            'quantity' => formatQty($qty),
+            'uom' => $uom,
+            'unit_cost' => number_format(floatval($po['unit_cost'] ?? 0), 2),
+            'order_date' => $po['order_date'] ? date('m/d/Y', strtotime($po['order_date'])) : null,
+            'expected_date' => $po['expected_date'] ? date('m/d/Y', strtotime($po['expected_date'])) : null,
+            'status' => $po['status'] ?? null,
+            'order_remarks' => trim((string) ($po['remarks'] ?? '')) ?: null,
+            'created_by' => $po['created_by_name'] ?? null,
+            'received_qty' => formatQty($recvTotal),
+            'received_date' => ($latest && $latest['received_date']) ? date('m/d/Y', strtotime($latest['received_date'])) : null,
+            'dr_number' => $latest ? trim((string) ($latest['dr_invoice_no'] ?? '')) : '',
+            'received_by' => $po['received_by_name'] ?? null,
+            'receiving_notes' => $receivingNotes,
+            'lot_number' => $latest['lot_number'] ?? null,
+            'expiry_date' => $latest['expiry_date'] ?? null,
+            'qc_decision' => $latest['qc_decision'] ?? null,
+            'inspector_name' => $latest['inspector_name'] ?? null,
+            'qc_date' => ($latest && $latest['qc_date']) ? date('m/d/Y H:i', strtotime($latest['qc_date'])) : null,
+            'qc_remarks' => $latest['qc_remarks'] ?? null,
+            'passed_qty' => $latest ? rtrim(rtrim(number_format(floatval($latest['passed_qty'] ?? 0), 4), '0'), '.') : null,
+            'rejected_qty' => $latest ? rtrim(rtrim(number_format(floatval($latest['rejected_qty'] ?? 0), 4), '0'), '.') : null,
+            'batches' => $batches,
+        ];
+    }
+
+    /**
+     * Raw (unformatted) purchasing PO row for the Edit modal, with an
+     * editable flag — cancelled/rejected orders are frozen; fully received
+     * & approved lines too (only QC may correct them post-inspection).
+     */
+    public function getPurchasingPoForEdit($id) {
+        $po = $this->getPurchasingPoById($id);
+        if (!$po) {
+            return false;
+        }
+        $frozen = ['cancelled', 'rejected'];
+        $receivedQty = floatval($po['received_qty'] ?? 0);
+        $dept = $_SESSION['department'] ?? '';
+        // Receipted lines are locked for everyone except QC (post-inspection
+        // corrections); quantity changes go through the staged-receipt Edit.
+        $editable = !in_array(strtolower((string) ($po['status'] ?? '')), $frozen, true)
+            && !($receivedQty > 0.0001 && $dept !== 'qc');
+        return [
+            'supplier_order_id' => (int) $po['supplier_order_id'],
+            'supplier_name' => $po['supplier_name'] ?? '',
+            'item_code' => $po['item_code'] ?? '',
+            'item_description' => $po['item_description'] ?? null,
+            'uom' => $po['item_uom'] ?? '',
+            'quantity' => formatQty(floatval($po['quantity'] ?? 0)),
+            'received_qty' => formatQty($receivedQty),
+            'unit_cost' => rtrim(rtrim(number_format(floatval($po['unit_cost'] ?? 0), 2), '0'), '.'),
+            'order_date' => $po['order_date'] ?? null,
+            'expected_date' => $po['expected_date'] ?? null,
+            'remarks' => trim((string) ($po['remarks'] ?? '')),
+            'status' => $po['status'] ?? null,
+            'editable' => $editable,
+        ];
+    }
+
+    /**
+     * Correct typo-level fields on a purchasing PO. Cancelled/rejected rows
+     * are frozen; rows with received quantities may still be edited but the
+     * quantity can never drop below what was already received. Item identity
+     * and any inventory/receiving links are preserved.
+     */
+    public function updatePurchasingPo($id, array $data) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare(
+            "SELECT supplier_order_id, status, received_qty FROM supplier_orders
+              WHERE supplier_order_id = :id AND `remove` = 0
+              LIMIT 1 FOR UPDATE"
+        );
+        $conn->beginTransaction();
+        try {
+            $stmt->execute(['id' => $id]);
+            $po = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$po) {
+                throw new \RuntimeException('Purchasing PO not found.');
+            }
+            if (in_array(strtolower((string) $po['status']), ['cancelled', 'rejected'], true)) {
+                throw new \RuntimeException('Cancelled or rejected orders cannot be edited.');
+            }
+            $receivedQty = floatval($po['received_qty']);
+            $dept = $_SESSION['department'] ?? '';
+            // Any receipted line is "received" — QC retains post-inspection
+            // correction rights; everyone else is locked, with quantity
+            // corrections done via the staged-receipt Edit instead.
+            if ($receivedQty > 0.0001 && $dept !== 'qc') {
+                throw new \RuntimeException('This PO already has received goods; editing the PO record is locked. '
+                    . 'Use the staged-receipt Edit in Receiving while the batch is still awaiting inspection.');
+            }
+            $newQty = floatval($data['quantity'] ?? 0);
+            if ($newQty <= 0) {
+                throw new \RuntimeException('Quantity must be greater than zero.');
+            }
+            if ($receivedQty > 0 && $newQty < $receivedQty) {
+                throw new \RuntimeException('Quantity cannot be less than the already-received quantity ('
+                    . formatQty($receivedQty) . ').');
+            }
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders SET
+                    supplier_name = :supplier_name,
+                    quantity = :quantity,
+                    unit_cost = :unit_cost,
+                    order_date = :order_date,
+                    expected_date = :expected_date,
+                    remarks = :remarks
+                  WHERE supplier_order_id = :id"
+            );
+            $upd->execute([
+                'supplier_name' => trim($data['supplier_name'] ?? ''),
+                'quantity' => $newQty,
+                'unit_cost' => floatval($data['unit_cost'] ?? 0),
+                'order_date' => ($data['order_date'] ?? '') !== '' ? $data['order_date'] : null,
+                'expected_date' => ($data['expected_date'] ?? '') !== '' ? $data['expected_date'] : null,
+                'remarks' => trim($data['remarks'] ?? '') !== '' ? trim($data['remarks']) : null,
+                'id' => $id,
+            ]);
+
+            $conn->commit();
+            return true;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    public function createPurchasingPo($data) {
+        $status = $data['status'] ?? 'requested';
+        $poId = $data['po_id'] ?? null;
+        $uom = $data['uom'] ?? null;
+        if ($uom === null || $uom === '') {
+            $uomStmt = self::getConnection()->prepare("SELECT item_uom FROM items WHERE item_id = ?");
+            $uomStmt->execute([$data['item_id']]);
+            $uom = $uomStmt->fetchColumn() ?: null;
+        }
+        $sql = "INSERT INTO supplier_orders (supplier_name, item_id, quantity, uom, unit_cost, order_date, expected_date, remarks, po_ref, created_by, status, po_id, received_qty, received_date)
+                VALUES (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date, :remarks, :po_ref, :created_by, :status, :po_id, 0, NULL)";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute([
+            'supplier_name' => $data['supplier_name'],
+            'item_id' => $data['item_id'],
+            'quantity' => $data['quantity'],
+            'uom' => $uom,
+            'unit_cost' => $data['unit_cost'],
+            'order_date' => $data['order_date'],
+            'expected_date' => $data['expected_date'],
+            'remarks' => $data['remarks'],
+            'po_ref' => $data['po_ref'] ?? null,
+            'created_by' => $data['created_by'],
+            'status' => $status,
+            'po_id' => $poId
+        ]);
+        return self::getConnection()->lastInsertId();
+    }
+
+    /**
+     * Manually created multi-line Purchasing PO (cart save). Every line of the
+     * PO shares one po_group_id (the id of the first inserted line) so WHSE
+     * Admin / System Admin decisions can act on the whole group. All lines are
+     * born at pending_whse_approval — the first gate of the manual PO chain.
+     * $header: po_ref, order_date, expected_date, remarks, created_by
+     * $lines:  [ [supplier_name, item_id, quantity, unit_cost], ... ]
+     */
+    public function createManualPoGroup($header, $lines) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $groupId = null;
+            $insert = $conn->prepare(
+                "INSERT INTO supplier_orders
+                    (supplier_name, item_id, quantity, uom, unit_cost, order_date, expected_date,
+                     remarks, po_ref, created_by, status, po_id, received_qty, received_date, po_group_id)
+                 VALUES
+                    (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date,
+                     :remarks, :po_ref, :created_by, 'pending_whse_approval', NULL, 0, NULL, :po_group_id)"
+            );
+            foreach ($lines as $line) {
+                $uomStmt = $conn->prepare("SELECT item_uom FROM items WHERE item_id = ?");
+                $uomStmt->execute([$line['item_id']]);
+                $uom = $uomStmt->fetchColumn() ?: null;
+                $insert->execute([
+                    'supplier_name' => $line['supplier_name'],
+                    'item_id' => $line['item_id'],
+                    'quantity' => $line['quantity'],
+                    'uom' => $uom,
+                    'unit_cost' => $line['unit_cost'],
+                    'order_date' => $header['order_date'] ?? null,
+                    'expected_date' => $header['expected_date'] ?? null,
+                    'remarks' => $header['remarks'] ?? null,
+                    'po_ref' => $header['po_ref'] ?? null,
+                    'created_by' => $header['created_by'],
+                    'po_group_id' => $groupId,
+                ]);
+                if ($groupId === null) {
+                    $groupId = (int) $conn->lastInsertId();
+                    $conn->prepare("UPDATE supplier_orders SET po_group_id = ? WHERE supplier_order_id = ?")
+                        ->execute([$groupId, $groupId]);
+                }
+            }
+            $conn->commit();
+            return ['po_group_id' => $groupId, 'line_count' => count($lines)];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * WHSE Admin gate for a manual PO group: every line still at
+     * pending_whse_approval moves to pending_admin_approval (System Admin).
+     * Throws when the line is gone, not a manual PO, or already decided.
+     */
+    public function approveManualPoGroup($id, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT supplier_order_id, status, po_group_id, mrp_run_id FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                throw new \RuntimeException('Purchasing PO not found.');
+            }
+            if (!empty($row['mrp_run_id']) && empty($row['po_group_id'])) {
+                throw new \RuntimeException('This is a born MRP requisition — it uses the MRP run approval gate, not the PO draft gate.');
+            }
+            if ($row['status'] !== 'pending_whse_approval') {
+                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval — refresh and try again.');
+            }
+            $groupId = $row['po_group_id'] ?: $row['supplier_order_id'];
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'pending_admin_approval', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note)
+                 WHERE po_group_id = :gid AND status = 'pending_whse_approval' AND `remove` = 0"
+            );
+            $upd->execute([
+                'note' => '[Approval] WHSE Admin approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i') . ' — awaiting System Admin.',
+                'gid' => $groupId,
+            ]);
+            $moved = $upd->rowCount();
+            if (!$moved) {
+                throw new \RuntimeException('No PO lines in this group are still awaiting WHSE Admin approval.');
+            }
+            $conn->commit();
+            return ['po_group_id' => $groupId, 'moved' => $moved];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * WHSE Admin reject for a manual PO group: every line still at
+     * pending_whse_approval is cancelled with the rejection reason.
+     */
+    public function rejectManualPoGroup($id, $reason, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT supplier_order_id, status, po_group_id, mrp_run_id FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                throw new \RuntimeException('Purchasing PO not found.');
+            }
+            if (!empty($row['mrp_run_id']) && empty($row['po_group_id'])) {
+                throw new \RuntimeException('This is a born MRP requisition — it uses the MRP run approval gate, not the PO draft gate.');
+            }
+            if ($row['status'] !== 'pending_whse_approval') {
+                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval — refresh and try again.');
+            }
+            $groupId = $row['po_group_id'] ?: $row['supplier_order_id'];
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'cancelled', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note)
+                 WHERE po_group_id = :gid AND status = 'pending_whse_approval' AND `remove` = 0"
+            );
+            $upd->execute([
+                'note' => '[Rejection] WHSE Admin rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                    . ' - Reason: ' . ($reason !== '' ? $reason : 'not provided'),
+                'gid' => $groupId,
+            ]);
+            $moved = $upd->rowCount();
+            if (!$moved) {
+                throw new \RuntimeException('No PO lines in this group are still awaiting WHSE Admin approval.');
+            }
+            $conn->commit();
+            return ['po_group_id' => $groupId, 'cancelled' => $moved];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Lines for the printable Purchasing PO page: all lines sharing the
+     * group of the given line (or just that line when it has no group).
+     */
+    public function getPoGroupForPrint($id) {
+        // Resolve the group first: cart POs print their po_group_id lines,
+        // MRP-sourced lines print the WHOLE run (so a processed source shows
+        // every RM item), ungrouped single rows print just themselves.
+        $keyStmt = self::getConnection()->prepare(
+            "SELECT po_group_id, mrp_run_id, supplier_order_id FROM supplier_orders
+             WHERE supplier_order_id = :id AND `remove` = 0"
+        );
+        $keyStmt->execute(['id' => $id]);
+        $key = $keyStmt->fetch(\PDO::FETCH_ASSOC);
+        if (!$key) {
+            return [];
+        }
+        if (!empty($key['po_group_id'])) {
+            $col = 'so.po_group_id';
+            $gid = (int) $key['po_group_id'];
+        } elseif (!empty($key['mrp_run_id'])) {
+            $col = 'so.mrp_run_id';
+            $gid = (int) $key['mrp_run_id'];
+        } else {
+            $col = 'so.supplier_order_id';
+            $gid = (int) $key['supplier_order_id'];
+        }
+        $stmt = self::getConnection()->prepare(
+            "SELECT so.*, i.item_code, i.item_description,
+                    COALESCE(so.uom,
+                        (SELECT bi.uom FROM fg_bom_items bi
+                         JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                         WHERE bi.item_id = so.item_id
+                           AND bi.uom IS NOT NULL AND bi.uom <> ''
+                         ORDER BY bi.id DESC LIMIT 1),
+                        i.item_uom) AS item_uom,
+                    u.full_name AS created_by_name
+             FROM supplier_orders so
+             JOIN items i ON so.item_id = i.item_id
+             JOIN users u ON so.created_by = u.user_id
+             WHERE so.`remove` = 0
+               AND {$col} = :gid
+             ORDER BY so.supplier_order_id ASC"
+        );
+        $stmt->execute(['gid' => $gid]);
+        return $stmt->fetchAll();
+    }
+
+    public function processPurchasingPo($id, $data) {
+        // po_ref is the explicit vendor PO reference entered by procurement;
+        // COALESCE keeps an existing value when the field is submitted blank.
+        // remarks keeps its COALESCE so blank submissions preserve receipt logs.
+        // PO drafts enter the WHSE Admin gate first (self-grouped via
+        // po_group_id — the discriminator vs. born MRP requisition rows).
+        $sql = "UPDATE supplier_orders
+                SET supplier_name = :supplier_name,
+                    quantity = :quantity,
+                    unit_cost = :unit_cost,
+                    order_date = :order_date,
+                    expected_date = :expected_date,
+                    remarks = COALESCE(:remarks, remarks),
+                    po_ref = COALESCE(:po_ref, po_ref),
+                    po_id = :po_id,
+                    po_group_id = COALESCE(po_group_id, :group_id),
+                    status = 'pending_whse_approval'
+                WHERE supplier_order_id = :id AND status IN ('requested', 'pending_whse_approval', 'pending_admin_approval')";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute([
+            'supplier_name' => $data['supplier_name'],
+            'quantity' => $data['quantity'],
+            'unit_cost' => $data['unit_cost'],
+            'order_date' => $data['order_date'],
+            'expected_date' => $data['expected_date'],
+            'remarks' => $data['remarks'],
+            'po_ref' => $data['po_ref'] ?? null,
+            'po_id' => $data['po_id'] ?? null,
+            'group_id' => $id,
+            'id' => $id
+        ]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Group Process for an MRP source: every listed line of the run still at
+     * 'requested' gets its supplier/qty/cost plus the shared header
+     * (dates + one PO REF) and enters the PO approval chain at the WHSE gate:
+     *   pending_whse_approval (WHSE Admin) → pending_admin_approval (System Admin)
+     * The processed lines become one manual-style group (po_group_id = first
+     * line) — the discriminator that tells them apart from born requisition
+     * rows still awaiting the run's own WHSE gate (those have po_group_id NULL).
+     * $header: order_date, expected_date, po_ref
+     * $lines:  [ [supplier_order_id, supplier_name, quantity, unit_cost], ... ]
+     * Returns the number of lines moved; throws when nothing was processed.
+     */
+    public function processMrpPoGroup($runId, $header, $lines) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $moved = 0;
+            $groupId = null;
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET supplier_name = :supplier_name,
+                     quantity = :quantity,
+                     unit_cost = :unit_cost,
+                     order_date = :order_date,
+                     expected_date = :expected_date,
+                     po_ref = :po_ref,
+                     status = 'pending_whse_approval',
+                     po_group_id = COALESCE(po_group_id, :group_id),
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id
+                   AND mrp_run_id = :run_id
+                   AND status = 'requested'
+                   AND `remove` = 0"
+            );
+            foreach ($lines as $line) {
+                if ($groupId === null) {
+                    $groupId = (int) $line['supplier_order_id'];
+                }
+                $upd->execute([
+                    'supplier_name' => $line['supplier_name'],
+                    'quantity' => $line['quantity'],
+                    'unit_cost' => $line['unit_cost'],
+                    'order_date' => $header['order_date'] ?? null,
+                    'expected_date' => $header['expected_date'] ?? null,
+                    'po_ref' => $header['po_ref'] ?? null,
+                    'group_id' => $groupId,
+                    'id' => (int) $line['supplier_order_id'],
+                    'run_id' => (int) $runId,
+                ]);
+                $moved += $upd->rowCount();
+            }
+            if (!$moved) {
+                throw new \RuntimeException('No lines from this MRP source are still awaiting processing — refresh and try again.');
+            }
+            $conn->commit();
+            return $moved;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // ─── MRP dual-approval gate (Draft → WHSE Admin → System Admin → Procurement) ───
+
+    /** Is this user id a Warehouse Admin approver (MRP gate, step 1)? */
+    public function isWarehouseApprover($userId) {
+        if (!$userId) return false;
+        $stmt = self::getConnection()->prepare(
+            "SELECT is_approver, role FROM users WHERE user_id = :id AND `remove` = 0 AND status = 1"
+        );
+        $stmt->execute(['id' => $userId]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if (!$row) return false;
+        // whse_admin role auto-passes the gate; legacy is_approver flag still honored.
+        return ($row['role'] ?? '') === 'whse_admin' || (bool) $row['is_approver'];
+    }
+
+    /**
+     * Read-only way for controllers to inspect a requisition before acting.
+     */
+    public function getSupplierOrderStatus($id) {
+        $sql = "SELECT so.*, i.item_code, i.item_description
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                WHERE so.supplier_order_id = :id AND so.`remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->fetch();
+    }
+
+    /**
+     * One approval-gate transition, row-locked so two approvers cannot race:
+     *   step 1 (warehouse admin):  pending_whse_approval      → pending_sysadmin_approval
+     *   step 2 (system admin):     pending_sysadmin_approval  → requested (released)
+     * Throws when the row is gone, not at the expected status, or not an
+     * MRP-generated requisition (mrp_run_id must be set — the gate only
+     * governs drafts born from an MRP run).
+     */
+    public function approveMrpRequisition($id, $currentStatus, $nextStatus, $stageLabel, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT status, mrp_run_id, po_group_id FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                throw new \RuntimeException('Requisition not found.');
+            }
+            if ($row['status'] !== $currentStatus) {
+                throw new \RuntimeException(
+                    'Requisition is no longer at the "' . $stageLabel . '" stage — refresh and try again.'
+                );
+            }
+            if (empty($row['mrp_run_id'])) {
+                throw new \RuntimeException('Only MRP-generated requisitions pass through the approval gate.');
+            }
+            // MRP / Purchasing PO separation: processed PO drafts pass the
+            // Purchasing PO gates, never the MRP run gates.
+            if (!empty($row['po_group_id'])) {
+                throw new \RuntimeException(
+                    'This line is a processed Purchasing PO draft — it passes the PO approval gates, not the MRP run gate.'
+                );
+            }
+
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = :status, last_update = NOW(),
+                     remarks = CONCAT(remarks, :note)
+                 WHERE supplier_order_id = :id"
+            );
+            $upd->execute([
+                'status' => $nextStatus,
+                'note' => ' [Approval] ' . $stageLabel . ' approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i'),
+                'id' => $id,
+            ]);
+            $conn->commit();
+            return $nextStatus;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Rejection at either gate: the draft is cancelled (terminal) with the
+     * reason appended to the remarks trail. Committed MRP stock (qty_allocated)
+     * is NOT released here — releasing stays with MRP History delete,
+     * consistent with cancelPurchasingPo()'s existing behavior.
+     */
+    public function rejectMrpRequisition($id, $currentStatus, $stageLabel, $reason, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT status, po_group_id FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                throw new \RuntimeException('Requisition not found.');
+            }
+            if ($row['status'] !== $currentStatus) {
+                throw new \RuntimeException(
+                    'Requisition is no longer at the "' . $stageLabel . '" stage — refresh and try again.'
+                );
+            }
+            // MRP / Purchasing PO separation: processed PO drafts pass the
+            // Purchasing PO gates, never the MRP run gates.
+            if (!empty($row['po_group_id'])) {
+                throw new \RuntimeException(
+                    'This line is a processed Purchasing PO draft — it passes the PO approval gates, not the MRP run gate.'
+                );
+            }
+
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'cancelled', last_update = NOW(),
+                     remarks = CONCAT(remarks, :note)
+                 WHERE supplier_order_id = :id"
+            );
+            $upd->execute([
+                'note' => ' [Approval] ' . $stageLabel . ' rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                        . ' — Reason: ' . ($reason !== '' ? $reason : 'not provided'),
+                'id' => $id,
+            ]);
+            $conn->commit();
+            return 'cancelled';
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /** Requisitions at an MRP approval stage ('whse' or 'sysadmin').
+     *  The warehouse viewport lists only its own stage; the admin viewport
+     *  lists BOTH draft stages with a computed stage badge, so nothing saved
+     *  for approval ever becomes invisible to the System Admin — rows at the
+     *  earlier stage render read-only ("Awaiting Warehouse Admin"). */
+    public function getMrpApprovalRows($stage) {
+        if ($stage === 'sysadmin') {
+            $sql = "SELECT so.supplier_order_id, so.quantity, so.uom, so.remarks, so.mrp_ref, so.mrp_run_id,
+                           so.date_created, i.item_code, i.item_description, i.item_type,
+                           COALESCE(so.uom,
+                                    (SELECT bi.uom FROM fg_bom_items bi
+                                     JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                     WHERE bi.item_id = so.item_id
+                                       AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                     ORDER BY bi.id DESC LIMIT 1),
+                                    i.item_uom) AS item_uom,
+                           u.full_name AS created_by_name,
+                           CASE so.status
+                               WHEN 'pending_sysadmin_approval' THEN 'sysadmin'
+                               ELSE 'whse'
+                           END AS gate_stage
+                    FROM supplier_orders so
+                    JOIN items i ON so.item_id = i.item_id
+                    JOIN users u ON so.created_by = u.user_id
+                    WHERE so.`remove` = 0
+                      AND so.status IN ('pending_whse_approval', 'pending_sysadmin_approval')
+                    ORDER BY so.mrp_run_id DESC, so.supplier_order_id ASC";
+            $stmt = self::getConnection()->prepare($sql);
+            $stmt->execute();
+            return $stmt->fetchAll();
+        }
+
+        $sql = "SELECT so.supplier_order_id, so.quantity, so.uom, so.remarks, so.mrp_ref, so.mrp_run_id,
+                       so.date_created, i.item_code, i.item_description, i.item_type,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.full_name AS created_by_name,
+                       'whse' AS gate_stage
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                WHERE so.`remove` = 0 AND so.status = 'pending_whse_approval'
+                ORDER BY so.mrp_run_id DESC, so.supplier_order_id ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute();
+        return $stmt->fetchAll();
+    }
+
+    /** Sidebar badge count: MRP runs (not rows) needing approval at the given stage. */
+    public function getMrpApprovalCount($stage) {
+        $status = $stage === 'sysadmin' ? 'pending_sysadmin_approval'
+                : ($stage === 'qc' ? 'pending_qc_approval' : 'pending_whse_approval');
+        $conn = self::getConnection();
+        $sql = "SELECT COUNT(DISTINCT mrp_run_id) FROM supplier_orders
+                WHERE `remove` = 0 AND status = :status AND mrp_run_id IS NOT NULL";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(['status' => $status]);
+        $count = (int) $stmt->fetchColumn();
+        // Zero-lacking runs awaiting the same gate (run-level column).
+        $zero = $conn->prepare("SELECT COUNT(*) FROM mrp_runs WHERE approval_status = :status");
+        $zero->execute(['status' => $status]);
+        return $count + (int) $zero->fetchColumn();
+    }
+
+    /**
+     * Sidebar badge count for the admin Approvals hub: every queue a System
+     * Admin must act on. MRP entries count one per RUN (all requisitions of a
+     * run are decided together); other queues count per row.
+     * Extend with new approval-bearing modules as they ship.
+     */
+    public function getAdminApprovalsCount() {
+        $conn = self::getConnection();
+        $count = 0;
+        foreach ([
+            "SELECT COUNT(DISTINCT mrp_run_id) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_sysadmin_approval' AND mrp_run_id IS NOT NULL",
+            "SELECT COUNT(*) FROM mrp_runs WHERE approval_status = 'pending_sysadmin_approval'",
+            "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_admin_approval'",
+            "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND overage_request_status = 'pending'",
+        ] as $sql) {
+            $count += (int) $conn->query($sql)->fetchColumn();
+        }
+        return $count;
+    }
+
+    /**
+     * MRP requisition drafts grouped per saved run for the approval screens:
+     * each entry carries the run header (MRP ref, FG, target qty, timestamp,
+     * preparer) plus its open draft items, so the Warehouse Admin can review
+     * and approve/reject one executive decision per run instead of row soup.
+     */
+    public function getMrpApprovalRuns($stage) {
+        $conn = self::getConnection();
+        $statusByStage = [
+            'sysadmin' => 'pending_sysadmin_approval',
+            'qc'       => 'pending_qc_approval',
+        ];
+        $status = $statusByStage[$stage] ?? 'pending_whse_approval';
+        $statusSet = $conn->quote($status);
+        $sql = "SELECT so.supplier_order_id, so.quantity, so.uom, so.remarks,
+                       so.status, i.item_code, i.item_description,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.customer_id, mr.bom_id,
+                       COALESCE(b.bom_code, mr.fg_code) AS bom_code,
+                       c.customer_name, mr.date_created AS run_date,
+                       ru.full_name AS run_user_name, u.full_name AS created_by_name
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                JOIN mrp_runs mr ON mr.run_id = so.mrp_run_id
+                LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                LEFT JOIN customers c ON mr.customer_id = c.customer_id
+                JOIN users ru ON mr.user_id = ru.user_id
+                WHERE so.`remove` = 0 AND so.status IN ($statusSet)
+                  -- MRP / Purchasing PO separation: run gates list BORN
+                  -- requisitions only. Processed PO drafts (po_group_id set)
+                  -- pass the Purchasing PO gates, never the MRP run gates.
+                  AND so.po_group_id IS NULL
+                ORDER BY mr.date_created DESC, mr.run_id DESC, so.supplier_order_id ASC";
+        $runs = [];
+        foreach ($conn->query($sql)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $runId = (int) $row['run_id'];
+            if (!isset($runs[$runId])) {
+                $runs[$runId] = [
+                    'run_id' => $runId,
+                    'mrp_ref' => $row['mrp_ref'] ?: ('MRP-#' . $runId),
+                    'fg_code' => $row['fg_code'],
+                    'target_qty' => $row['target_qty'],
+                    'bom_id' => $row['bom_id'],
+                    'bom_code' => $row['bom_code'],
+                    'customer_name' => $row['customer_name'],
+                    'run_date' => $row['run_date'],
+                    'run_user_name' => $row['run_user_name'],
+                    'items' => [],
+                    'zero_lacking' => false,
+                ];
+            }
+            $runs[$runId]['items'][] = [
+                'supplier_order_id' => $row['supplier_order_id'],
+                'item_code' => $row['item_code'],
+                'item_description' => $row['item_description'],
+                'quantity' => $row['quantity'],
+                'item_uom' => $row['item_uom'] ?? $row['uom'],
+            ];
+        }
+
+        // Zero-lacking runs: gate progress lives on mrp_runs.approval_status
+        // (they have no requisitions) — surface them at the same stage.
+        $zeroSql = "SELECT mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
+                           COALESCE(b.bom_code, mr.fg_code) AS bom_code,
+                           c.customer_name, mr.date_created AS run_date,
+                           ru.full_name AS run_user_name
+                    FROM mrp_runs mr
+                    LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                    LEFT JOIN customers c ON mr.customer_id = c.customer_id
+                    JOIN users ru ON mr.user_id = ru.user_id
+                    WHERE mr.approval_status = $statusSet
+                    ORDER BY mr.date_created DESC, mr.run_id DESC";
+        foreach ($conn->query($zeroSql)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $runId = (int) $row['run_id'];
+            if (isset($runs[$runId])) continue;   // requisition-bearing run already listed
+            $runs[$runId] = [
+                'run_id' => $runId,
+                'mrp_ref' => $row['mrp_ref'] ?: ('MRP-#' . $runId),
+                'fg_code' => $row['fg_code'],
+                'target_qty' => $row['target_qty'],
+                'bom_id' => $row['bom_id'],
+                'bom_code' => $row['bom_code'],
+                'customer_name' => $row['customer_name'],
+                'run_date' => $row['run_date'],
+                'run_user_name' => $row['run_user_name'],
+                'items' => [],
+                'zero_lacking' => true,
+            ];
+        }
+        return array_values($runs);
+    }
+
+    /**
+     * Peek a run's gate state: non-empty approval_status = zero-lacking run
+     * (header-managed); NULL = requisition-bearing run (row-managed).
+     */
+    public function getMrpRunApprovalStatus($runId) {
+        $stmt = self::getConnection()->prepare(
+            "SELECT approval_status FROM mrp_runs WHERE run_id = :run_id"
+        );
+        $stmt->execute(['run_id' => (int) $runId]);
+        $val = $stmt->fetchColumn();
+        return $val === false ? null : $val;
+    }
+
+    /**
+     * Run-level approval decision. Two gates for EVERY run:
+     *   step 1 (warehouse admin):  pending_whse_approval      → pending_sysadmin_approval
+     *   step 2 (system admin):     pending_sysadmin_approval  → requested (requisitions
+     *                                 released to Procurement + stock reserved) or
+     *                                 approved (zero-lacking runs, stock reserved)
+     * QC Admin no longer gates the run — raw material inspection happens at
+     * Receiving (goods received → QC → stock added). The legacy
+     * pending_qc_approval current-status is still accepted so the data
+     * migration can release runs stranded at the old QC gate.
+     * Requisition-bearing runs flip their open supplier_orders rows (row-locked
+     * on the run header so a concurrent decision on another stage cannot
+     * interleave). Zero-lacking runs (approval_status set on the header) flip
+     * the run-level column instead — no requisitions exist for them.
+     * Returns moved count + run metadata.
+     */
+    public function decideMrpRun($runId, $currentStatus, $newStatus, $approverLabel, $reason = '') {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $lock = $conn->prepare(
+                "SELECT run_id, mrp_ref, approval_status FROM mrp_runs WHERE run_id = :run_id FOR UPDATE"
+            );
+            $lock->execute(['run_id' => $runId]);
+            $run = $lock->fetch(\PDO::FETCH_ASSOC);
+            if (!$run) throw new \RuntimeException('MRP run not found.');
+
+            // Zero-lacking run: gates live on the run header, not supplier_orders.
+            if (!empty($run['approval_status'])) {
+                if ($run['approval_status'] !== $currentStatus) {
+                    throw new \RuntimeException('This run is no longer at the awaited approval stage — refresh and try again.');
+                }
+                $conn->prepare(
+                    "UPDATE mrp_runs SET approval_status = :new_status WHERE run_id = :run_id"
+                )->execute(['new_status' => $newStatus, 'run_id' => $runId]);
+
+                // Release gate: the approved plan reserves its materials
+                // (System Admin release, or the legacy QC-gate migration path).
+                if ($newStatus === 'approved'
+                    && in_array($currentStatus, ['pending_sysadmin_approval', 'pending_qc_approval'], true)) {
+                    $this->bookMrpRunAllocation($conn, $runId);
+                }
+
+                $conn->commit();
+                return ['moved' => 0, 'mrp_ref' => $run['mrp_ref'], 'zero_lacking' => true];
+            }
+
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = :new_status, last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
+                                      :note)
+                 WHERE mrp_run_id = :run_id AND `remove` = 0 AND status = :current_status
+                   -- MRP / Purchasing PO separation: run gates only ever move
+                   -- BORN requisitions; processed PO drafts (po_group_id set)
+                   -- pass the Purchasing PO gates, never the run gates.
+                   AND po_group_id IS NULL"
+            );
+            $prefix = $newStatus === 'cancelled'
+                ? ' [Approval] Run requisitions rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                  . ' — Reason: ' . ($reason !== '' ? $reason : 'not provided')
+                : ' [Approval] Run requisitions approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i');
+            $upd->execute([
+                'new_status' => $newStatus,
+                'note' => $prefix,
+                'run_id' => $runId,
+                'current_status' => $currentStatus,
+            ]);
+            $moved = $upd->rowCount();
+            if ($moved <= 0) {
+                throw new \RuntimeException('No requisitions for this run remain at the awaited stage — refresh and try again.');
+            }
+
+            // Release gate: the run passes both approvals and is released to
+            // Procurement — NOW the frozen requirement turns into an official
+            // reservation: qty_allocated is booked and qty_committed recorded.
+            // (Legacy pending_qc_approval accepted for the data migration.)
+            if ($newStatus === 'requested'
+                && in_array($currentStatus, ['pending_sysadmin_approval', 'pending_qc_approval'], true)) {
+                $this->bookMrpRunAllocation($conn, $runId);
+            }
+            $conn->commit();
+            return ['moved' => $moved, 'mrp_ref' => $run['mrp_ref'], 'zero_lacking' => false];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Book the frozen requirement as an official reservation: qty_allocated
+     * += total_reqt per component and qty_committed recorded. Called inside
+     * decideMrpRun's transaction at the RELEASE (System Admin) gate only.
+     * $allowedItemIds restricts reservation to an explicit subset (QC check:
+     * only Approved/Waived components); null reserves every component.
+     */
+    private function bookMrpRunAllocation($conn, $runId, ?array $allowedItemIds = null) {
+        $items = $conn->prepare(
+            "SELECT component_item_id, total_reqt, qty_committed
+             FROM mrp_run_items
+             WHERE run_id = :run_id AND total_reqt > 0
+             ORDER BY id ASC FOR UPDATE"
+        );
+        $items->execute(['run_id' => $runId]);
+        $alloc = $conn->prepare(
+            "INSERT INTO inventory_balances (item_id, site_code, qty_allocated)
+             VALUES (:item_id, :site_code, :qty)
+             ON DUPLICATE KEY UPDATE qty_allocated = qty_allocated + :qty2"
+        );
+        $commit = $conn->prepare(
+            "UPDATE mrp_run_items
+             SET qty_committed = total_reqt
+             WHERE run_id = :run_id AND component_item_id = :item_id AND total_reqt > 0 AND qty_committed = 0"
+        );
+        foreach ($items->fetchAll(\PDO::FETCH_ASSOC) as $item) {
+            if (floatval($item['qty_committed']) > 0) continue;   // already committed earlier
+            $itemId = (int) $item['component_item_id'];
+            if ($allowedItemIds !== null && !in_array($itemId, $allowedItemIds, true)) {
+                continue;   // excluded (e.g. QC-rejected component)
+            }
+            $alloc->execute([
+                'item_id' => $itemId,
+                'site_code' => self::DEFAULT_SITE_CODE,
+                'qty' => floatval($item['total_reqt']),
+                'qty2' => floatval($item['total_reqt']),
+            ]);
+            $commit->execute(['run_id' => $runId, 'item_id' => $itemId]);
+        }
+    }
+
+    /**
+     * Runs the Warehouse Admin already signed, so the decision history is
+     * reviewable: each run shows whether its requisitions still await the
+     * System Admin or were released to Procurement. Terminally received/
+     * cancelled runs are left to MRP History.
+     */
+    public function getMrpWhseDecisionRuns($limit = 20) {
+        $conn = self::getConnection();
+        $sql = "SELECT mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id, mr.bom_id IS NULL AS no_bom,
+                       b.bom_code, mr.date_created AS run_date, ru.full_name AS run_user_name,
+                       COUNT(so.supplier_order_id) AS item_count,
+                       SUM(CASE WHEN so.status = 'pending_sysadmin_approval' THEN 1 ELSE 0 END) AS st_awaiting_sysadmin,
+                       SUM(CASE WHEN so.status = 'pending_qc_approval' THEN 1 ELSE 0 END) AS st_awaiting_qc,
+                       SUM(CASE WHEN so.status = 'requested' THEN 1 ELSE 0 END) AS st_released
+                FROM supplier_orders so
+                JOIN mrp_runs mr ON mr.run_id = so.mrp_run_id
+                LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                JOIN users ru ON mr.user_id = ru.user_id
+                WHERE so.`remove` = 0
+                  AND so.status IN ('pending_sysadmin_approval', 'pending_qc_approval', 'requested')
+                GROUP BY mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id, mr.date_created, ru.full_name, b.bom_code
+                HAVING st_awaiting_sysadmin > 0 OR st_awaiting_qc > 0 OR st_released > 0
+                ORDER BY mr.date_created DESC
+                LIMIT :limit";
+        $stmt = $conn->prepare($sql);
+        $stmt->bindValue(':limit', (int) $limit, \PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            if ((int) $row['st_awaiting_sysadmin'] > 0) {
+                $row['tracking_label'] = 'For Approval (System Admin)';
+                $row['tracking_badge'] = 'bg-info text-dark';
+            } elseif ((int) $row['st_awaiting_qc'] > 0) {
+                $row['tracking_label'] = 'For Approval (QC Admin)';
+                $row['tracking_badge'] = 'bg-primary';
+            } else {
+                $row['tracking_label'] = 'Approved — In Procurement';
+                $row['tracking_badge'] = 'bg-success';
+            }
+        }
+        unset($row);
+
+        // Zero-lacking runs the WHSE Admin signed (gates on the run header).
+        $zeroSql = "SELECT mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
+                           mr.bom_id IS NULL AS no_bom, b.bom_code,
+                           mr.date_created AS run_date, ru.full_name AS run_user_name,
+                           0 AS item_count, 0 AS st_awaiting_sysadmin, 0 AS st_awaiting_qc, 0 AS st_released,
+                           mr.approval_status
+                    FROM mrp_runs mr
+                    LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                    JOIN users ru ON mr.user_id = ru.user_id
+                    WHERE mr.approval_status IN ('pending_sysadmin_approval', 'pending_qc_approval', 'approved', 'cancelled')
+                    ORDER BY mr.date_created DESC
+                    LIMIT :limit2";
+        $zstmt = $conn->prepare($zeroSql);
+        $zstmt->bindValue(':limit2', (int) $limit, \PDO::PARAM_INT);
+        $zstmt->execute();
+        foreach ($zstmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $labels = [
+                'pending_sysadmin_approval' => ['For Approval (System Admin)', 'bg-info text-dark'],
+                'pending_qc_approval'       => ['For Approval (QC Admin)', 'bg-primary'],
+                'approved'                  => ['Approved — No Purchase Requests', 'bg-success'],
+                'cancelled'                 => ['Rejected / Cancelled', 'bg-dark'],
+            ];
+            [$row['tracking_label'], $row['tracking_badge']] = $labels[$row['approval_status']] ?? ['Unknown', 'bg-secondary'];
+            $rows[] = $row;
+        }
+        return $rows;
+    }
+
+    /**
+     * MRP runs the System Admin actually decided (APPROVE/REJECT recorded in
+     * audit_logs with target_type = 'mrp_run'), joined back to the run so the
+     * admin Approvals hub shows the same run-level tracking view as the
+     * warehouse "Runs I Signed" table, with the full review modal available.
+     */
+    public function getMrpSysadminDecisionRuns($limit = 20) {
+        $conn = self::getConnection();
+        $sql = "SELECT al.action AS decision, al.created_at AS decided_at,
+                       mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
+                       mr.bom_id IS NULL AS no_bom, b.bom_code,
+                       mr.date_created AS run_date, ru.full_name AS run_user_name,
+                       COUNT(so.supplier_order_id) AS item_count,
+                       SUM(CASE WHEN so.status = 'requested' THEN 1 ELSE 0 END) AS st_released,
+                       SUM(CASE WHEN so.status = 'cancelled' THEN 1 ELSE 0 END) AS st_cancelled
+                FROM audit_logs al
+                JOIN mrp_runs mr ON mr.run_id = al.target_id
+                LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                JOIN users ru ON ru.user_id = mr.user_id
+                LEFT JOIN supplier_orders so ON so.mrp_run_id = mr.run_id AND so.`remove` = 0
+                WHERE al.department = 'admin'
+                  AND al.action IN ('APPROVE', 'REJECT')
+                  AND al.target_type = 'mrp_run'
+                GROUP BY al.log_id, mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
+                         b.bom_code, mr.date_created, ru.full_name
+                ORDER BY al.created_at DESC
+                LIMIT :limit";
+        $stmt = $conn->prepare($sql);
+        $stmt->bindValue(':limit', (int) $limit, \PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            if ($row['decision'] === 'REJECT') {
+                $row['tracking_label'] = 'Rejected — Cancelled';
+                $row['tracking_badge'] = 'bg-danger';
+            } elseif ((int) $row['st_released'] > 0) {
+                $row['tracking_label'] = 'Approved — In Procurement';
+                $row['tracking_badge'] = 'bg-success';
+            } else {
+                // SysAdmin signed it: zero-lacking runs complete at this gate
+                // (no purchase requests; QC inspection happens at Receiving only).
+                $row['tracking_label'] = 'Approved — No Purchase Requests';
+                $row['tracking_badge'] = 'bg-success';
+            }
+        }
+        unset($row);
+        return $rows;
+    }
+
+    /**
+     * Runs the QC Admin actually decided (APPROVE/REJECT with department='qc'
+     * on target_type = 'mrp_run') — the "Runs I Checked" table on the QC
+     * MRP Check page.
+     */
+    public function getMrpQcDecisionRuns($limit = 20) {
+        $conn = self::getConnection();
+        $sql = "SELECT al.action AS decision, al.created_at AS decided_at,
+                       mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
+                       mr.bom_id IS NULL AS no_bom, b.bom_code,
+                       mr.date_created AS run_date, ru.full_name AS run_user_name,
+                       mr.approval_status,
+                       (SELECT COUNT(*) FROM supplier_orders so
+                        WHERE so.mrp_run_id = mr.run_id AND so.`remove` = 0) AS item_count
+                FROM audit_logs al
+                JOIN mrp_runs mr ON mr.run_id = al.target_id
+                LEFT JOIN fg_boms b ON b.id = mr.bom_id
+                JOIN users ru ON ru.user_id = mr.user_id
+                WHERE al.department = 'qc'
+                  AND al.action IN ('APPROVE', 'REJECT')
+                  AND al.target_type = 'mrp_run'
+                ORDER BY al.created_at DESC
+                LIMIT :limit";
+        $stmt = $conn->prepare($sql);
+        $stmt->bindValue(':limit', (int) $limit, \PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            if ($row['decision'] === 'REJECT') {
+                $row['tracking_label'] = 'Rejected — Cancelled';
+                $row['tracking_badge'] = 'bg-danger';
+            } elseif ((int) $row['item_count'] > 0) {
+                $row['tracking_label'] = 'Approved — In Procurement';
+                $row['tracking_badge'] = 'bg-success';
+            } else {
+                $row['tracking_label'] = 'Approved — No Purchase Requests';
+                $row['tracking_badge'] = 'bg-success';
+            }
+        }
+        unset($row);
+        return $rows;
+    }
+
+    /**
+     * Stock commitment guard for the legacy per-row sysadmin approve path:
+     * commits qty_allocated for a run's components only once NO row of the
+     * run remains at either approval stage (i.e., the run is fully released).
+     * Call after each row-level System Admin approval; no-ops until then.
+     */
+    public function commitMrpRunStockIfReleased($runId) {
+        if (!$runId) return 0;
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $remaining = $conn->prepare(
+                "SELECT COUNT(*) FROM supplier_orders
+                 WHERE mrp_run_id = :run_id AND `remove` = 0
+                   AND status IN ('pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval')"
+            );
+            $remaining->execute(['run_id' => $runId]);
+            if ((int) $remaining->fetchColumn() > 0) {
+                // Some requisitions have not passed the System Admin gate yet.
+                $conn->commit();
+                return 0;
+            }
+            $items = $conn->prepare(
+                "SELECT id, component_item_id, total_reqt, qty_committed
+                 FROM mrp_run_items
+                 WHERE run_id = :run_id AND total_reqt > 0
+                 ORDER BY id ASC FOR UPDATE"
+            );
+            $items->execute(['run_id' => $runId]);
+            $alloc = $conn->prepare(
+                "INSERT INTO inventory_balances (item_id, site_code, qty_allocated)
+                 VALUES (:item_id, :site_code, :qty)
+                 ON DUPLICATE KEY UPDATE qty_allocated = qty_allocated + :qty2"
+            );
+            $committedCount = 0;
+            foreach ($items->fetchAll(\PDO::FETCH_ASSOC) as $item) {
+                if (floatval($item['qty_committed']) > 0) continue;
+                $alloc->execute([
+                    'item_id' => (int) $item['component_item_id'],
+                    'site_code' => self::DEFAULT_SITE_CODE,
+                    'qty' => floatval($item['total_reqt']),
+                    'qty2' => floatval($item['total_reqt']),
+                ]);
+                $committedCount++;
+            }
+            $conn->prepare(
+                "UPDATE mrp_run_items
+                 SET qty_committed = total_reqt
+                 WHERE run_id = :run_id AND total_reqt > 0 AND qty_committed = 0"
+            )->execute(['run_id' => $runId]);
+            $conn->commit();
+            return $committedCount;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // ─── Receiving overage guardrails (System Admin approval) ────────────────
+    // Under / partial receipts pass straight through to QC. Over-receipts
+    // (received qty beyond the ordered total) are blocked at receiving until
+    // the System Admin approves the overage amount (step: warehouse submits
+    // the shipment → request stored pending → admin approves → warehouse
+    // retried within the approved cap → straight to QC).
+
+    /**
+     * Record/refresh a pending overage request for a supplier order: the
+     * cumulative received total (IQ received + this shipment - ordered).
+     * Kept even while another request is pending (the newest shipment size
+     * wins) so warehouse never needs two flows for one line.
+     */
+    public function requestOverageApproval($id, $requestedOverQty) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT status FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) throw new \RuntimeException('Requisition not found.');
+            if (in_array($row['status'], ['cancelled', 'rejected', 'received'], true)) {
+                throw new \RuntimeException('Cannot request overage approval for a closed/rejected order.');
+            }
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET overage_request_qty = :qty,
+                     overage_request_status = 'pending',
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id"
+            )->execute(['qty' => $requestedOverQty, 'id' => $id]);
+            $conn->commit();
+            return true;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /** Pending overage approvals for the System Admin gate list. */
+    public function getPendingOverageApprovals() {
+        $sql = "SELECT so.supplier_order_id, so.quantity, COALESCE(so.received_qty, 0) AS received_qty,
+                       so.overage_request_qty, so.item_id, i.item_code, i.item_description,
+                       i.item_uom, so.supplier_name, so.po_ref, so.mrp_ref
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                WHERE so.`remove` = 0 AND so.overage_request_status = 'pending'
+                ORDER BY so.supplier_order_id ASC";
+        return self::getConnection()->query($sql)->fetchAll();
+    }
+
+    /** System Admin approval of a pending overage request. */
+    public function approveOverageRequest($id, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT overage_request_qty, overage_request_status, item_id, quantity FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) throw new \RuntimeException('Requisition not found.');
+            if ($row['overage_request_status'] !== 'pending') {
+                throw new \RuntimeException(
+                    'This overage request is no longer pending (current state: ' .
+                    ($row['overage_request_status'] ?: 'none') . '). Refresh and try again.'
+                );
+            }
+            if (floatval($row['overage_request_qty'] ?? 0) <= 0) {
+                throw new \RuntimeException('No overage quantity is attached to this request.');
+            }
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET overage_request_status = 'approved',
+                     overage_approved_qty = overage_request_qty,
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
+                                      ' [Overage] Approved +', overage_request_qty, ' beyond ordered by ', :approver, ' on ', NOW()),
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id"
+            )->execute(['id' => $id, 'approver' => $approverLabel]);
+            $conn->commit();
+            return floatval($row['overage_request_qty']);
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /** System Admin rejection of a pending overage request. */
+    public function rejectOverageRequest($id, $reason, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT overage_request_qty, overage_request_status FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) throw new \RuntimeException('Requisition not found.');
+            if ($row['overage_request_status'] !== 'pending') {
+                throw new \RuntimeException(
+                    'This overage request is no longer pending (current state: ' .
+                    ($row['overage_request_status'] ?: 'none') . '). Refresh and try again.'
+                );
+            }
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET overage_request_status = 'rejected',
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
+                                      ' [Overage] Rejected (', overage_request_qty, ' beyond ordered) by ', :approver, ' on ', NOW(),
+                                      ' — Reason: ', :reason),
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id"
+            )->execute(['id' => $id, 'approver' => $approverLabel, 'reason' => $reason !== '' ? $reason : 'not provided']);
+            $conn->commit();
+            return floatval($row['overage_request_qty']);
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // ─── Purchasing PO Admin Approval Gate (Processed drafts) ─────────────────
+    // When Procurement processes requested items into POs the resulting row is
+    // a draft (pending_admin_approval). System Admin approval — and only that
+    // (no Warehouse Admin step here) — flips it to the Active 'pending' status
+    // that Receiving works from.
+
+    /** System Admin approval of a processed PO draft. Returns the order info. */
+    public function approvePurchaseOrderDraft($id, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT status FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) throw new \RuntimeException('Purchasing PO not found.');
+            if ($row['status'] !== 'pending_admin_approval') {
+                throw new \RuntimeException('This PO is not awaiting System Admin approval (current status: '
+                    . ($row['status'] ?: 'unknown') . '). Refresh and try again.');
+            }
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'pending', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
+                                      ' [Approval] PO draft approved by ', :approver, ' on ', NOW())
+                 WHERE supplier_order_id = :id"
+            )->execute(['id' => $id, 'approver' => $approverLabel]);
+            $conn->commit();
+            return 'pending';
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /** System Admin rejection of a processed PO draft (cancelled with reason). */
+    public function rejectPurchaseOrderDraft($id, $reason, $approverLabel) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT status FROM supplier_orders
+                 WHERE supplier_order_id = :id AND `remove` = 0 FOR UPDATE"
+            );
+            $stmt->execute(['id' => $id]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) throw new \RuntimeException('Purchasing PO not found.');
+            if ($row['status'] !== 'pending_admin_approval') {
+                throw new \RuntimeException('This PO is not awaiting System Admin approval (current status: '
+                    . ($row['status'] ?: 'unknown') . '). Refresh and try again.');
+            }
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'cancelled', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
+                                      ' [Approval] PO draft rejected by ', :approver, ' on ', NOW(),
+                                      ' — Reason: ', :reason),
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id"
+            )->execute(['id' => $id, 'approver' => $approverLabel, 'reason' => $reason !== '' ? $reason : 'not provided']);
+            $conn->commit();
+            return 'cancelled';
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Bulk-process selected requisitions into ONE consolidated PO draft.
+     *
+     * All selected rows must share the same item â€” validated here as well as
+     * in the browser, with the offending item codes in the error. The oldest
+     * selected row survives with quantity = SUM(selected) and the merged MRP
+     * reference tags (MRP1, MRP2, ...); the remaining rows are marked
+     * status 'PO_Created' â€” kept visible in Purchasing "All Orders" for audit
+     * but excluded from Receiving's tabs and from the MRP pending-coverage
+     * math (which only counts requested + open PO statuses), so the summed
+     * quantity is never counted twice.
+     *
+     * Returns ['consolidated_id' => int, 'absorbed' => int, 'total_qty' => float, 'mrp_refs' => array].
+     */
+    public function batchProcessPurchasingPo($ids, $data) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $ids = array_values(array_unique(array_map('intval', (array) $ids)));
+            if (!$ids) {
+                throw new \RuntimeException('No orders selected.');
+            }
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+
+            $checkStmt = $conn->prepare(
+                "SELECT so.supplier_order_id, so.item_id, so.quantity, so.status, so.mrp_ref, i.item_code
+                 FROM supplier_orders so
+                 JOIN items i ON so.item_id = i.item_id
+                 WHERE so.supplier_order_id IN ({$placeholders}) AND so.`remove` = 0
+                 ORDER BY so.supplier_order_id ASC"
+            );
+            $checkStmt->execute($ids);
+            $rows = $checkStmt->fetchAll();
+
+            if (count($rows) !== count($ids)) {
+                throw new \RuntimeException('One or more selected orders were not found or have been deleted.');
+            }
+          foreach ($rows as $row) {
+            if (!in_array($row['status'], ['requested', 'pending_whse_approval', 'pending_admin_approval'])) {
+                throw new \RuntimeException("Order #{$row['supplier_order_id']} is not in Requested / Pending WHSE Approval / Pending Admin Approval status. Please refresh and try again.");
+            }
+        }
+
+            // Validation: every selected row must be the SAME item code.
+            $codes = [];
+            foreach ($rows as $row) {
+                $codes[$row['item_code']] = true;
+            }
+            if (count($codes) > 1) {
+                throw new \RuntimeException(
+                    'You can only bulk process requisitions for the SAME item code. Selected items contain: '
+                    . implode(', ', array_keys($codes)) . '.'
+                );
+            }
+
+            // Oldest selected row becomes the single consolidated PO draft.
+            $survivorId = (int) $rows[0]['supplier_order_id'];
+            $absorbedIds = [];
+            $totalQty = 0.0;
+            $mrpRefs = [];
+            foreach ($rows as $row) {
+                $totalQty += floatval($row['quantity']);
+                $rowId = (int) $row['supplier_order_id'];
+                if ($rowId !== $survivorId) {
+                    $absorbedIds[] = $rowId;
+                }
+                $ref = trim((string) ($row['mrp_ref'] ?? ''));
+                if ($ref !== '' && !in_array($ref, $mrpRefs, true)) {
+                    $mrpRefs[] = $ref;
+                }
+            }
+            if ($totalQty <= 0) {
+                throw new \RuntimeException('Consolidated quantity must be greater than zero.');
+            }
+
+            // mrp_ref is varchar(30): keep the merged tag list inside the column.
+            $mergedRef = $mrpRefs ? implode(', ', $mrpRefs) : null;
+            if ($mergedRef !== null && strlen($mergedRef) > 30) {
+                $mergedRef = substr($mergedRef, 0, 30);
+            }
+
+            $note = 'Bulk-consolidated ' . count($rows) . ' requisition(s) #'
+                  . implode(', ', $ids)
+                  . ($mrpRefs ? ' | MRP refs: ' . implode(', ', $mrpRefs) : '');
+
+            // Survivor: the summed PO draft (order_date kept when not posted).
+            // Enters the WHSE Admin gate first; po_group_id = self marks it as
+            // a processed PO draft (not a born run requisition).
+            $conn->prepare(
+                "UPDATE supplier_orders
+                 SET supplier_name = :supplier_name,
+                     quantity = :quantity,
+                     unit_cost = :unit_cost,
+                     order_date = COALESCE(:order_date, order_date),
+                     expected_date = :expected_date,
+                     status = 'pending_whse_approval',
+                     po_group_id = COALESCE(po_group_id, :group_id),
+                     mrp_ref = COALESCE(:mrp_ref, mrp_ref),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note),
+                     last_update = NOW()
+                 WHERE supplier_order_id = :id AND `remove` = 0"
+            )->execute([
+                'supplier_name' => $data['supplier_name'],
+                'quantity' => $totalQty,
+                'unit_cost' => $data['unit_cost'],
+                'order_date' => $data['order_date'] ?? null,
+                'expected_date' => $data['expected_date'] ?? null,
+                'group_id' => $survivorId,
+                'mrp_ref' => $mergedRef,
+                'note' => $note,
+                'id' => $survivorId,
+            ]);
+
+            // Absorbed rows: marked as converted, never deleted.
+            if ($absorbedIds) {
+                $absParams = ['note' => 'Consolidated into PO #' . $survivorId];
+                $absPlaceholders = [];
+                foreach ($absorbedIds as $idx => $absId) {
+                    $key = ':a' . $idx;
+                    $absPlaceholders[] = $key;
+                    $absParams[$key] = $absId;
+                }
+                $conn->prepare(
+                    "UPDATE supplier_orders
+                     SET status = 'PO_Created',
+                         remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note),
+                         last_update = NOW()
+                     WHERE supplier_order_id IN (" . implode(', ', $absPlaceholders) . ") AND `remove` = 0"
+                )->execute($absParams);
+            }
+
+            $conn->commit();
+            return [
+                'consolidated_id' => $survivorId,
+                'absorbed' => count($absorbedIds),
+                'total_qty' => $totalQty,
+                'mrp_refs' => $mrpRefs,
+            ];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    public function cancelPurchasingPo($id) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $order = $this->getPurchasingPoById($id);
+            if (!$order) {
+                throw new \RuntimeException('Purchasing PO not found.');
+            }
+            // Cannot cancel once any receipt has been staged: the goods already
+            // sit in the QC inspection queue / received counts and must go
+            // through inspection instead of being silently voided.
+            if (floatval($order['received_qty'] ?? 0) > 0.0001) {
+                throw new \RuntimeException('Cannot cancel: this PO already has received goods awaiting inspection.');
+            }
+            if (in_array($order['status'], ['cancelled', 'received', 'completed', 'partially_received', 'For Inspection'])) {
+                throw new \RuntimeException('Cannot cancel a purchasing PO with status "' . ucfirst($order['status']) . '".');
+            }
+
+            // Pull any pending QC queue entries for this order so ghost items
+            // do not remain in the inspection queue, and release their
+            // inspection hold quantity. Staging rows are retained (CANCELLED).
+            $pendings = $conn->prepare(
+                "SELECT id, item_code, received_qty FROM receiving_items
+                 WHERE supplier_order_id = :sid AND qc_status = 'PENDING_QC'"
+            );
+            $pendings->execute(['sid' => $id]);
+            foreach ($pendings->fetchAll() as $pi) {
+                $holdQty = floatval($pi['received_qty']);
+                if ($holdQty > 0) {
+                    $conn->prepare(
+                        "UPDATE inventory_balances
+                         SET qty_for_inspect = GREATEST(qty_for_inspect - :qty, 0)
+                         WHERE item_id = :item_id AND site_code = :site_code"
+                    )->execute(['qty' => $holdQty, 'item_id' => $order['item_id'], 'site_code' => self::DEFAULT_SITE_CODE]);
+                }
+                $conn->prepare(
+                    "UPDATE receiving_items
+                     SET qc_status = 'CANCELLED',
+                         remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks,'') = '' THEN '' ELSE ' | ' END, 'Cancelled with purchasing PO #', :sid)
+                     WHERE id = :rid"
+                )->execute(['sid' => $id, 'rid' => $pi['id']]);
+            }
+
+            $conn->prepare(
+                "UPDATE supplier_orders SET status = 'cancelled', last_update = NOW() WHERE supplier_order_id = :id"
+            )->execute(['id' => $id]);
+
+            $conn->commit();
+            return true;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    public function deletePurchasingPo($id) {
+        $sql = "UPDATE supplier_orders SET `remove` = 1 WHERE supplier_order_id = :id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    // â”€â”€â”€ Receiving Purchasing PO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    /**
+     * Status sets behind the Receiving PO filter tabs.
+     * Returns null = no status restriction (All Shipments).
+     * A concrete $filters['status'] (dropdown) always wins over the tab.
+     */
+    private function receivingStatusTabSet($tab) {
+        switch ((string) $tab) {
+            case 'pending':      // In-Transit: ordered/underway, awaiting receipt
+            case '':             // default â€” Receiving has no "All Shipments" view
+                return ['pending', 'processed', 'partially_received'];
+            case 'inspection':   // received into quarantine, awaiting QC decision
+                return ['For Inspection'];
+            case 'completed':    // terminal outcomes: approved + rejected + cancelled
+                return ['received', 'rejected', 'cancelled'];
+            case 'all':          // legacy bookmarked URL only
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * Per-tab row counts for the receiving status tabs.
+     * "requested" lines are excluded â€” they never appear on Receiving.
+     */
+    public function getReceivingTabCounts() {
+        $conn = self::getConnection();
+        $sql = "SELECT status, COUNT(*) AS c FROM supplier_orders
+                WHERE `remove` = 0
+                  AND status NOT IN ('requested', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval')
+                GROUP BY status";
+        $byStatus = [];
+        $all = 0;
+        foreach ($conn->query($sql)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $byStatus[$row['status']] = (int) $row['c'];
+            $all += (int) $row['c'];
+        }
+        $sumOf = function (array $set) use ($byStatus) {
+            $total = 0;
+            foreach ($set as $status) {
+                $total += $byStatus[$status] ?? 0;
+            }
+            return $total;
+        };
+        // In-Transit: only lines with a receivable balance (strict rule).
+        $pendingCount = (int) $conn->query(
+            "SELECT COUNT(*) FROM supplier_orders
+             WHERE `remove` = 0 AND status IN ('pending', 'processed', 'partially_received')
+               AND (quantity - COALESCE(received_qty, 0)) > 0.0001"
+        )->fetchColumn();
+        // For QC Inspection: fully-staged lines plus any line with an
+        // uninspected (PENDING_QC) batch.
+        $inspectionCount = (int) $conn->query(
+            "SELECT COUNT(*) FROM supplier_orders so
+             WHERE so.`remove` = 0 AND so.status NOT IN ('requested', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval', 'received', 'rejected', 'cancelled')
+               AND (so.status = 'For Inspection' OR EXISTS (
+                   SELECT 1 FROM receiving_items rix
+                   WHERE rix.supplier_order_id = so.supplier_order_id AND rix.qc_status = 'PENDING_QC'))"
+        )->fetchColumn();
+        return [
+            'all' => $all,
+            'pending' => $pendingCount,
+            'inspection' => $inspectionCount,
+            'completed' => $sumOf($this->receivingStatusTabSet('completed')),
+        ];
+    }
+
+    public function getReceivingPoFiltered($filters = []) {
+        // Receiving never lists requisitions: procurement owns those until they
+        // are processed into supplier orders. Unreleased approval drafts are
+        // likewise invisible here (warehouse/admin gate them in Purchasing PO).
+        // Excluded for every tab and for the status dropdown alike.
+        $where = ["so.`remove` = 0",
+                  "so.status NOT IN ('requested', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval')"];
+        $params = [];
+
+        // Exact status (dropdown) overrides the tab group.
+        if (!empty($filters['status']) && $filters['status'] !== 'all') {
+            $statuses = [$filters['status']];
+        } else {
+            $statuses = $this->receivingStatusTabSet($filters['tab'] ?? '');
+        }
+        // For QC Inspection tab the status set alone is too narrow — fully-staged
+        // lines AND any line with an uninspected batch qualify (see below), so the
+        // plain status IN() is replaced by the compound predicate.
+        $isInspectionTab = ($filters['tab'] ?? '') === 'inspection' && empty($filters['status']);
+        if ($statuses !== null && !$isInspectionTab) {
+            $placeholders = [];
+            foreach ($statuses as $i => $status) {
+                $placeholders[] = ":st{$i}";
+                $params["st{$i}"] = $status;
+            }
+            $where[] = 'so.status IN (' . implode(', ', $placeholders) . ')';
+        }
+        // Strict In-Transit rule: a line is receivable only while a balance
+        // remains — fully-staged ('For Inspection') or fully-received lines
+        // never linger in In-Transit even if status data drifts.
+        if (($filters['tab'] ?? '') === 'pending' && empty($filters['status'])) {
+            $where[] = '(so.quantity - COALESCE(so.received_qty, 0)) > 0.0001';
+        }
+        // For QC Inspection tab: fully-staged lines AND any line that still has
+        // an uninspected batch (e.g. partially_received with a staged 20 while
+        // the 10 balance sits in In-Transit). Terminal outcomes stay in Completed.
+        if (($filters['tab'] ?? '') === 'inspection' && empty($filters['status'])) {
+            $where[] = "so.status NOT IN ('received', 'rejected', 'cancelled')
+                        AND (so.status = 'For Inspection' OR EXISTS (
+                            SELECT 1 FROM receiving_items rix
+                            WHERE rix.supplier_order_id = so.supplier_order_id AND rix.qc_status = 'PENDING_QC'))";
+        }
+        if (!empty($filters['supplier'])) {
+            $where[] = "so.supplier_name = :supplier";
+            $params['supplier'] = $filters['supplier'];
+        }
+        if (!empty($filters['search'])) {
+            $where[] = "(so.supplier_name LIKE :search1 OR i.item_code LIKE :search2 OR i.item_description LIKE :search3 OR so.po_ref LIKE :search4 OR so.remarks LIKE :search5)";
+            $params['search1'] = '%' . $filters['search'] . '%';
+            $params['search2'] = $params['search1'];
+            $params['search3'] = $params['search1'];
+            $params['search4'] = $params['search1'];
+            $params['search5'] = $params['search1'];
+        }
+
+        $whereSql = implode(' AND ', $where);
+        // PO Ref is the explicit po_ref entered by procurement; '-' when empty.
+        $sql = "SELECT so.*, i.item_code, i.item_description, i.item_type,
+                       EXISTS (SELECT 1 FROM receiving_items rix
+                               WHERE rix.supplier_order_id = so.supplier_order_id
+                                 AND rix.qc_status = 'PENDING_QC') AS has_pending_qc,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.full_name AS created_by_name,
+                       ru.full_name AS received_by_name,
+                       CASE WHEN so.po_ref IS NOT NULL AND TRIM(so.po_ref) <> ''
+                            THEN TRIM(so.po_ref)
+                            ELSE '-'
+                       END AS po_ref_display
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                LEFT JOIN users ru ON ru.user_id = so.received_by
+                WHERE {$whereSql}
+                ORDER BY so.date_created DESC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    public function getPurchasingPoSuppliers() {
+        $sql = "SELECT DISTINCT supplier_name FROM supplier_orders WHERE `remove` = 0 AND status IN ('pending', 'processed', 'partially_received', 'For Inspection', 'received', 'rejected', 'cancelled') ORDER BY supplier_name";
+        $stmt = self::getConnection()->query($sql);
+        return $stmt->fetchAll(\PDO::FETCH_COLUMN);
+    }
+
+    public function receivePurchasingPo($id, $data) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $order = $this->getPurchasingPoById($id);
+            if (!$order) {
+                throw new \RuntimeException('Purchasing PO not found.');
+            }
+
+            $receivedQty = floatval($data['received_qty']);
+            $currentReceived = floatval($order['received_qty'] ?? 0);
+            $orderedQty = floatval($order['quantity']);
+            $newReceivedQty = $currentReceived + $receivedQty;
+
+            // Server-side guard: exact / partial receipts (<= ordered) pass
+            // straight through. Receiving beyond the ordered total is allowed
+            // only within an approved overage (overage_request_status =
+            // 'approved' caps the excess at overage_approved_qty).
+            if ($receivedQty <= 0) {
+                throw new \RuntimeException('Received quantity must be greater than zero.');
+            }
+            $remaining = $orderedQty - $currentReceived;
+            $hasApprovedOver = (string) ($order['overage_request_status'] ?? '') === 'approved';
+            $approvedOver = $hasApprovedOver ? floatval($order['overage_approved_qty'] ?? 0) : 0.0;
+            $receivingCap = $orderedQty + $approvedOver;
+            if ($newReceivedQty > $receivingCap + 0.0001) {
+                throw new \RuntimeException(
+                    'Cannot receive ' . formatQty($receivedQty) . ' — only ' .
+                    formatQty(max($remaining + $approvedOver, 0)) . ' remaining (ordered ' .
+                    formatQty($orderedQty) . ($approvedOver > 0 ? ' + approved overage ' . formatQty($approvedOver) : '') .
+                    '). Receipts beyond the ordered quantity require System Admin overage approval.'
+                );
+            }
+            // Resolve PO ref up front (used for staging + duplicate check).
+            // receiving_items.po_ref (NOT NULL) takes the explicit po_ref entered
+            // by procurement; only when left blank fall back to the internal id
+            // so the QC queue still has an identifier. Never the customer PO number.
+            $ref = trim((string) ($order['po_ref'] ?? ''));
+            $poRef = $ref !== '' ? $ref : 'SO #' . $id;
+            $remarksParts = [];
+            if (!empty($data['lot_number'])) $remarksParts[] = 'Lot: ' . $data['lot_number'];
+            if (!empty($data['expiry_date'])) $remarksParts[] = 'Expiry: ' . $data['expiry_date'];
+            if (!empty($data['remarks'])) $remarksParts[] = $data['remarks'];
+            $stagingRemarks = $remarksParts ? implode(' | ', $remarksParts) : null;
+
+            // Every confirmed submission is its own batch: insert a fresh QC
+            // queue row and add to supplier_orders.received_qty below. Duplicate
+            // protection (double-click / back-resubmit) is handled upstream by
+            // the one-shot receipt_token in WarehouseController::receivePurchasingPo,
+            // so a genuine second batch while the first is still PENDING_QC is
+            // not mistaken for a resubmit and is no longer silently swallowed.
+
+            // Partial receiving: a balance still due keeps the order open as
+            // 'partially_received' so warehouse can receive the next batch.
+            // Only a fully-ordered receipt gates the line to QC inspection
+            // (guarded above). The pending QC batch stays queued regardless,
+            // because the queue is driven by receiving_items.qc_status.
+            $remainingAfter = max(0, $orderedQty - $newReceivedQty);
+            $qcGateStatus = $remainingAfter > 0.0001 ? 'partially_received' : 'For Inspection';
+            // Account that transacted this receipt (WarehouseController passes
+            // $_SESSION['user_id']); kept on the order as the latest receiver and
+            // on each receiving_items batch so multi-batch receipts stay attributable.
+            $receivedBy = !empty($data['received_by']) ? (int) $data['received_by'] : null;
+            $sql = "UPDATE supplier_orders 
+                    SET received_qty = :received_qty,
+                        received_date = :received_date,
+                        received_by = :received_by,
+                        status = :status,
+                        last_update = NOW()
+                    WHERE supplier_order_id = :id";
+            $stmt = $conn->prepare($sql);
+            $stmt->execute([
+                'received_qty' => $newReceivedQty,
+                'received_date' => $data['received_date'],
+                'received_by' => $receivedBy,
+                'status' => $qcGateStatus,
+                'id' => $id
+            ]);
+
+            // Stage the receipt for the QC inspection queue (same transaction).
+            $conn->prepare("
+                INSERT INTO receiving_items
+                    (po_ref, supplier, item_code, item_name, uom,
+                     ordered_qty, received_qty, passed_qty, rejected_qty,
+                     lot_number, expiry_date, received_date, received_by,
+                     remarks, qc_status, supplier_order_id)
+                VALUES
+                    (:po_ref, :supplier, :item_code, :item_name, :uom,
+                     :ordered_qty, :received_qty, 0, 0,
+                     :lot_number, :expiry_date, :received_date, :received_by,
+                     :remarks, 'PENDING_QC', :supplier_order_id)
+            ")->execute([
+                'po_ref' => $poRef,
+                'supplier' => $order['supplier_name'],
+                'item_code' => $order['item_code'],
+                'item_name' => $order['item_description'],
+                'uom' => $order['item_uom'],
+                'ordered_qty' => $orderedQty,
+                'received_qty' => $receivedQty,
+                'lot_number' => $data['lot_number'] ?? null,
+                'expiry_date' => $data['expiry_date'] ?? null,
+                'received_date' => $data['received_date'],
+                'received_by' => $receivedBy,
+                'remarks' => $stagingRemarks,
+                'supplier_order_id' => $id,
+            ]);
+            $receivingItemId = (int) $conn->lastInsertId();
+
+            // Gatekeeping: received goods sit in inspection hold until QC approves them.
+            // Available SOH is computed from qty_on_hand only; qty_for_inspect is excluded.
+            $conn->prepare("
+                INSERT INTO inventory_balances (item_id, site_code, qty_on_hand, qty_for_inspect)
+                VALUES (:item_id, :site_code, 0, :qty)
+                ON DUPLICATE KEY UPDATE qty_for_inspect = qty_for_inspect + :qty2
+            ")->execute([
+                'item_id' => $order['item_id'],
+                'site_code' => self::DEFAULT_SITE_CODE,
+                'qty' => $receivedQty,
+                'qty2' => $receivedQty
+            ]);
+
+            // Log the receipt details
+            if (!empty($data['remarks']) || !empty($data['lot_number'])) {
+                $receiptInfo = [];
+                if (!empty($data['lot_number'])) $receiptInfo[] = "Lot: {$data['lot_number']}";
+                if (!empty($data['expiry_date'])) $receiptInfo[] = "Expiry: {$data['expiry_date']}";
+                if (!empty($data['remarks'])) $receiptInfo[] = $data['remarks'];
+                
+                $receiptRemarks = implode(' | ', $receiptInfo);
+                $existingRemarks = $order['remarks'] ?? '';
+                $updatedRemarks = $existingRemarks ? $existingRemarks . "\n[Receipt] " . $receiptRemarks : "[Receipt] " . $receiptRemarks;
+                
+                $conn->prepare("UPDATE supplier_orders SET remarks = :remarks WHERE supplier_order_id = :id")
+                    ->execute(['remarks' => $updatedRemarks, 'id' => $id]);
+            }
+
+            $conn->commit();
+            return ['success' => true, 'receiving_item_id' => $receivingItemId, 'po_ref' => $poRef, 'status' => $qcGateStatus];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Load the pending QC staging batch (receiving_items) of a supplier order
+     * for the "Edit Receiving (staged)" modal â€” lot, expiry, qty, remarks.
+     */
+    public function getReceivingStagingForEdit($supplierOrderId) {
+        $sql = "SELECT ri.id, ri.supplier_order_id, ri.po_ref, ri.item_code, ri.item_name,
+                       ri.uom, ri.ordered_qty, ri.received_qty, ri.lot_number, ri.expiry_date,
+                       ri.remarks, ri.qc_status, ri.received_date,
+                       so.quantity AS ordered_total, so.received_qty AS cumulative_received,
+                       so.status AS order_status
+                FROM receiving_items ri
+                JOIN supplier_orders so ON so.supplier_order_id = ri.supplier_order_id
+                WHERE ri.supplier_order_id = :sid AND ri.qc_status = 'PENDING_QC'
+                ORDER BY ri.id DESC
+                LIMIT 1";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['sid' => intval($supplierOrderId)]);
+        return $stmt->fetch();
+    }
+
+    /**
+     * Save corrections to a staged (PENDING_QC) receiving batch: received qty,
+     * lot number, expiry date and remarks. Adjusts the inspection-hold balance
+     * and the order's cumulative received qty / status accordingly.
+     */
+    public function updateReceivingStaging($id, $data) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare(
+                "SELECT ri.*, so.quantity AS ordered_total, so.received_qty AS cumulative_received, so.item_id,
+                        so.overage_request_status, so.overage_approved_qty
+                 FROM receiving_items ri
+                 JOIN supplier_orders so ON so.supplier_order_id = ri.supplier_order_id
+                 WHERE ri.id = :id FOR UPDATE"
+            );
+            $stmt->execute(['id' => intval($id)]);
+            $row = $stmt->fetch();
+            if (!$row) {
+                throw new \RuntimeException('Staged receipt not found.');
+            }
+            if ($row['qc_status'] !== 'PENDING_QC') {
+                throw new \RuntimeException('Only batches still awaiting QC inspection can be edited.');
+            }
+
+            $newQty = floatval($data['received_qty']);
+            $oldQty = floatval($row['received_qty']);
+            if ($newQty <= 0) {
+                throw new \RuntimeException('Received quantity must be greater than zero.');
+            }
+            // Cumulative received excluding this batch must fit the ordered
+            // total, plus any System Admin approved overage.
+            $otherReceived = floatval($row['cumulative_received']) - $oldQty;
+            $stagingCap = floatval($row['ordered_total'])
+                + ((string) ($row['overage_request_status'] ?? '') === 'approved'
+                    ? floatval($row['overage_approved_qty'] ?? 0) : 0.0);
+            if ($otherReceived + $newQty > $stagingCap + 0.0001) {
+                throw new \RuntimeException(
+                    'Received quantity cannot exceed the receiving limit of ' .
+                    formatQty($stagingCap) . ' (ordered ' . formatQty(floatval($row['ordered_total'])) .
+                    ' incl. any approved overage).'
+                );
+            }
+
+            $remarks = trim((string) ($data['remarks'] ?? ''));
+            $lot = trim((string) ($data['lot_number'] ?? ''));
+            $expiry = trim((string) ($data['expiry_date'] ?? ''));
+
+            $conn->prepare(
+                "UPDATE receiving_items
+                 SET received_qty = :qty, lot_number = :lot, expiry_date = :expiry, remarks = :remarks
+                 WHERE id = :id"
+            )->execute([
+                'qty' => $newQty,
+                'lot' => $lot !== '' ? $lot : null,
+                'expiry' => $expiry !== '' ? $expiry : null,
+                'remarks' => $remarks !== '' ? $remarks : null,
+                'id' => $id,
+            ]);
+
+            // Mirror the delta onto the inspection hold and the order totals.
+            $delta = $newQty - $oldQty;
+            if (abs($delta) > 0.0001) {
+                $conn->prepare(
+                    "UPDATE inventory_balances
+                     SET qty_for_inspect = GREATEST(qty_for_inspect + :delta, 0)
+                     WHERE item_id = :item_id AND site_code = :site_code"
+                )->execute([
+                    'delta' => $delta,
+                    'item_id' => $row['item_id'],
+                    'site_code' => self::DEFAULT_SITE_CODE,
+                ]);
+
+                $newCumulative = max(0, floatval($row['cumulative_received']) + $delta);
+                $remaining = floatval($row['ordered_total']) - $newCumulative;
+                // A balance still due keeps the order open as 'partially_received'
+                // so the remaining qty stays receivable under In-Transit; only a
+                // fully-staged order gates to 'For Inspection' (0 balance left).
+                $status = $remaining > 0.0001 ? 'partially_received' : 'For Inspection';
+                $conn->prepare(
+                    "UPDATE supplier_orders
+                     SET received_qty = :qty, status = :status, last_update = NOW()
+                     WHERE supplier_order_id = :sid"
+                )->execute([
+                    'qty' => $newCumulative,
+                    'status' => $status,
+                    'sid' => $row['supplier_order_id'],
+                ]);
+            }
+
+            $conn->commit();
+            return true;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    // â”€â”€â”€ MRP Snapshots â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    public function saveMrpRun($po_id, $customer_id, $user_id, $sections, $consolidated) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $stmt = $conn->prepare("INSERT INTO mrp_runs (po_id, customer_id, user_id) VALUES (:po_id, :customer_id, :user_id)");
+            $stmt->execute(['po_id' => $po_id, 'customer_id' => $customer_id, 'user_id' => $user_id]);
+            $runId = $conn->lastInsertId();
+
+            $itemStmt = $conn->prepare("INSERT INTO mrp_run_items (run_id, fg_item_id, component_item_id, total_reqt, soh, allocated, pending, excess, remarks)
+                VALUES (:run_id, :fg_item_id, :component_item_id, :total_reqt, :soh, :allocated, :pending, :excess, :remarks)");
+
+            foreach ($sections as $sec) {
+                foreach ($sec['components'] as $comp) {
+                    $itemStmt->execute([
+                        'run_id' => $runId,
+                        'fg_item_id' => $sec['fg_item_id'],
+                        'component_item_id' => $comp['component_item_id'],
+                        'total_reqt' => $comp['total_reqt'],
+                        'soh' => $comp['soh'],
+                        'allocated' => $comp['allocated'],
+                        'pending' => $comp['pending'],
+                        'excess' => $comp['excess'],
+                        'remarks' => $comp['remarks']
+                    ]);
+                }
+            }
+
+            $conn->commit();
+            return $runId;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Save an FG/customer/target MRP calculation: history run + component lines,
+     * committed-stock allocation, and the purchase requests for lacking items â€”
+     * all in one transaction so a failure leaves no half-saved run.
+     *
+     * $rows    â€” every BOM component: component_item_id, required, soh, allocated
+     * $lacking â€” [item_id => ['quantity' => float, 'uom' => string]] recomputed by caller
+     */
+    /**
+     * Next MRP reference in the MRP#YYYY-XXXX sequence (e.g. MRP#2026-0001).
+     * The sequence restarts every calendar year and only reads refs that
+     * already match the current-year format, so legacy refs (MRP-#<id>, MRP1)
+     * never feed the counter.
+     *
+     * $lockForUpdate serializes concurrent generators by locking the newest
+     * mrp_runs row â€” call it inside a transaction (saveMrpCalculationRun does)
+     * so two simultaneous saves cannot mint the same number.
+     */
+    public function generateNextMrpRef($conn = null, $lockForUpdate = false) {
+        $conn = $conn ?: self::getConnection();
+        $prefix = 'MRP#' . date('Y') . '-';
+
+        if ($lockForUpdate) {
+            // 1) Serialize generators on the newest row (and the table's
+            //    supremum gap when empty). 2) Locking read of the sequence:
+            //    a plain SELECT here would reuse this transaction's earlier
+            //    snapshot (saveMrpCalculationRun reads items first) and miss
+            //    refs committed after it â€” FOR UPDATE always sees the latest.
+            $conn->query('SELECT run_id FROM mrp_runs ORDER BY run_id DESC LIMIT 1 FOR UPDATE');
+        }
+
+        $stmt = $conn->prepare(
+            "SELECT mrp_ref FROM mrp_runs WHERE mrp_ref LIKE :prefix" . ($lockForUpdate ? ' FOR UPDATE' : '')
+        );
+        $stmt->execute([':prefix' => $prefix . '%']);
+
+        $maxNum = 0;
+        $existing = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_COLUMN) as $ref) {
+            $existing[(string) $ref] = true;
+            if (preg_match('/-(\d+)$/', (string) $ref, $m)) {
+                $maxNum = max($maxNum, intval($m[1]));
+            }
+        }
+
+        // Defensive: skip any candidate already taken in this year's sequence.
+        do {
+            $maxNum++;
+            $candidate = $prefix . str_pad($maxNum, 4, '0', STR_PAD_LEFT);
+        } while (isset($existing[$candidate]));
+
+        return $candidate;
+    }
+
+    public function saveMrpCalculationRun($customerId, $fgItemId, $targetQty, $userId, array $rows, array $lacking, $customRef = null, $bomId = null) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $fgStmt = $conn->prepare("SELECT item_code FROM items WHERE item_id = :id");
+            $fgStmt->execute(['id' => $fgItemId]);
+            $fgCode = $fgStmt->fetchColumn();
+            if ($fgCode === false) {
+                throw new \RuntimeException('Finished good not found.');
+            }
+
+            // Server-assigned sequence (MRP#YYYY-XXXX), generated fresh inside
+            // this transaction under the row lock so the saved ref is unique.
+            // The prompt modal only previews this number â€” $customRef is ignored.
+            $mrpRef = $this->generateNextMrpRef($conn, true);
+
+            // Zero-lacking runs have no requisitions, so their gate progress
+            // lives on the run header (approval_status) instead of
+            // supplier_orders — they still pass all three approval gates.
+            $runApprovalStatus = empty($lacking) ? 'pending_whse_approval' : null;
+
+            $conn->prepare(
+                "INSERT INTO mrp_runs (po_id, customer_id, user_id, fg_item_id, bom_id, fg_code, target_qty, mrp_ref, approval_status)
+                 VALUES (NULL, :customer_id, :user_id, :fg_item_id, :bom_id, :fg_code, :target_qty, :mrp_ref, :approval_status)"
+            )->execute([
+                'customer_id' => $customerId > 0 ? $customerId : null,
+                'user_id' => $userId,
+                'fg_item_id' => $fgItemId,
+                'bom_id' => !empty($bomId) ? intval($bomId) : null,
+                'fg_code' => $fgCode,
+                'target_qty' => $targetQty,
+                'mrp_ref' => $mrpRef,
+                'approval_status' => $runApprovalStatus,
+            ]);
+            $runId = (int) $conn->lastInsertId();
+
+            $itemStmt = $conn->prepare(
+                "INSERT INTO mrp_run_items
+                    (run_id, fg_item_id, component_item_id, total_reqt, soh, allocated,
+                     pending, excess, remarks, qty_committed)
+                 VALUES
+                    (:run_id, :fg_item_id, :component_item_id, :total_reqt, :soh, :allocated,
+                     :pending, :excess, :remarks, 0)"
+            );
+
+            // FROZEN: a run still in For Approval is only a drafted calculation —
+            // qty_committed = 0 and inventory_balances.qty_allocated is untouched, so
+            // ALLOCATED totals and Pending PO / RR never see unapproved runs. Stock is
+            // committed (qty_committed = total_reqt) by decideMrpRun() when the System
+            // Admin finally releases the run to Procurement.
+            foreach ($rows as $row) {
+                $itemId = (int) $row['component_item_id'];
+                $required = floatval($row['required']);
+                $soh = floatval($row['soh']);
+                $allocated = floatval($row['allocated']);
+                $pendingPoRr = floatval($row['pending_po_rr'] ?? 0);
+                // Mirrors the Calculate screen: excess is measured against
+                // unallocated physical SOH only (never negative). Pending
+                // PO/RR is stored informational and never nets the shortage.
+                $available = max(0, $soh - $allocated);
+                $excess = $available - $required;
+
+                if ($required <= 0) {
+                    $remarks = 'NO NEED';
+                } elseif ($excess < 0) {
+                    $remarks = 'LACKING';
+                } elseif ($excess < $available * 0.1) {
+                    $remarks = 'LOW STOCK';
+                } else {
+                    $remarks = 'OK';
+                }
+
+                $itemStmt->execute([
+                    'run_id' => $runId,
+                    'fg_item_id' => $fgItemId,
+                    'component_item_id' => $itemId,
+                    'total_reqt' => $required,
+                    'soh' => $soh,
+                    'allocated' => $allocated,
+                    'pending' => $pendingPoRr,
+                    'excess' => $excess,
+                    'remarks' => $remarks,
+                ]);
+            }
+
+            // Purchase requests for lacking items: every MRP run INSERTs its
+            // own distinct draft row (pending_whse_approval) — quantities push
+            // to Procurement only after BOTH approval gates (warehouse admin,
+            // then system admin) flip the status to 'requested'. Earlier
+            // requisitions (and procurement's own) are never UPDATEd or
+            // deleted here, so each snapshot keeps its own requisition trail.
+            // Rows are tagged with this run id (mrp_run_id + mrp_ref + the
+            // legacy remarks format) so deleteMrpRun() finds them and the
+            // Purchasing table shows the MRP origin.
+            $queued = 0;
+            foreach ($lacking as $itemId => $target) {
+                $this->createSupplierOrder([
+                    'supplier_name' => 'Pending Selection',
+                    'item_id' => $itemId,
+                    'quantity' => $target['quantity'],
+                    'uom' => $target['uom'] ?? null,
+                    'unit_cost' => 0,
+                    'order_date' => date('Y-m-d'),
+                    'expected_date' => null,
+                    'remarks' => 'Auto-generated from MRP Run #' . $runId,
+                    'created_by' => $userId,
+                    'status' => 'pending_whse_approval',
+                    'po_id' => null,
+                    'mrp_run_id' => $runId,
+                    'mrp_ref' => $mrpRef,
+                ]);
+                $queued++;
+            }
+
+            $conn->commit();
+            return [
+                'run_id' => $runId,
+                'queued' => $queued,
+                'committed' => 0,
+                'mrp_ref' => $mrpRef,
+                'zero_lacking' => empty($lacking),
+            ];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    public function getMrpRunsByPO($po_id) {
+        $sql = "SELECT mr.*, u.full_name AS user_name
+                FROM mrp_runs mr
+                JOIN users u ON mr.user_id = u.user_id
+                WHERE mr.po_id = :po_id
+                ORDER BY mr.date_created DESC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['po_id' => $po_id]);
+        return $this->deriveMrpRunStatuses($stmt->fetchAll());
+    }
+
+    /**
+     * Snapshot detail rows for the history modal (and PDF / delete release).
+     *
+     * FROZEN columns: total_reqt, soh, allocated, pending, excess and remarks are
+     * selected explicitly from mrp_run_items â€” captured at save time â€” so callers
+     * always get the historical figures. The items joins supply static descriptors
+     * only (codes, descriptions, uom) and never touch view_inventory_status.
+     *
+     * Values are returned RAW: the PDF runs number_format()/abs() on them and
+     * deleteMrpRun() subtracts qty_committed. Display formatting is applied by
+     * WarehouseController::mrpRunDetail() for the modal JSON.
+     */
+    public function getMrpRunItems($run_id) {
+        $sql = "SELECT mri.id, mri.run_id, mri.fg_item_id, mri.component_item_id,
+                       mri.total_reqt, mri.soh, mri.allocated, mri.pending,
+                       mri.excess, mri.remarks, mri.qty_committed,
+                       i.item_code AS fg_code, i.item_description AS fg_name,
+                       ic.item_code AS component_code, ic.item_description AS component_name,
+                       ic.item_uom AS component_uom, ic.item_type AS component_type
+                FROM mrp_run_items mri
+                JOIN items i ON mri.fg_item_id = i.item_id
+                JOIN items ic ON mri.component_item_id = ic.item_id
+                WHERE mri.run_id = :run_id
+                ORDER BY mri.fg_item_id, mri.component_item_id";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['run_id' => $run_id]);
+        return $stmt->fetchAll();
+    }
+
+    public function getExistingMrpRunForPO($po_id) {
+        $sql = "SELECT run_id FROM mrp_runs WHERE po_id = :po_id LIMIT 1";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['po_id' => $po_id]);
+        return $stmt->fetch();
+    }
+
+    /**
+     * Every supplier order a run generated: matched on mrp_run_id first, then
+     * the legacy remarks convention â€” procurement may have rewritten remarks
+     * after processing, and rows written before the column existed only carry
+     * the remarks form.
+     */
+    public function getLinkedSupplierOrdersForRun($run_id) {
+        $sql = "SELECT supplier_order_id, item_id, quantity, status
+                FROM supplier_orders
+                WHERE (mrp_run_id = :run_id
+                       OR remarks = CONCAT('Auto-generated from MRP Run #', :run_id2))
+                  AND `remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['run_id' => $run_id, 'run_id2' => $run_id]);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * MRP Check items modal data: every frozen component of the run joined to
+     * its latest Raw Material Analysis Report (if any) and its requisition
+     * (if any) so the QC Admin can inspect and track per-item progress.
+     */
+    public function getMrpRunQcItems($runId) {
+        $conn = self::getConnection();
+        $items = $this->getMrpRunItems($runId);
+        $latestReports = [];
+        $stmt = $conn->prepare(
+            "SELECT car.* FROM qc_analysis_reports car
+             WHERE car.run_id = :run_id
+               AND car.report_id = (
+                   SELECT car2.report_id FROM qc_analysis_reports car2
+                   WHERE car2.run_id = car.run_id AND car2.component_item_id = car.component_item_id
+                   ORDER BY car2.date_inspected DESC, car2.report_id DESC LIMIT 1
+               )"
+        );
+        $stmt->execute(['run_id' => (int) $runId]);
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $latestReports[(int) $row['component_item_id']] = $row;
+        }
+        $requisitions = [];
+        foreach ($this->getLinkedSupplierOrdersForRun($runId) as $order) {
+            $requisitions[(int) $order['item_id']] = $order;
+        }
+
+        // Items whose stock already passed Receiving Inspection — their RM was
+        // quality-approved there, so the MRP Check needs no new report for them.
+        $approvedFromReceiving = [];
+        $componentIds = array_map('intval', array_column($items, 'component_item_id'));
+        if ($componentIds) {
+            $placeholders = implode(',', array_fill(0, count($componentIds), '?'));
+            $apStmt = $conn->prepare(
+                "SELECT i.item_id, MAX(ri.received_date) AS last_passed_date
+                 FROM receiving_items ri
+                 JOIN items i ON ri.item_code = i.item_code
+                 WHERE ri.qc_status = 'PASSED' AND i.item_id IN ($placeholders)
+                 GROUP BY i.item_id"
+            );
+            $apStmt->execute($componentIds);
+            foreach ($apStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $approvedFromReceiving[(int) $row['item_id']] = $row['last_passed_date'];
+            }
+        }
+
+        foreach ($items as &$item) {
+            $itemId = (int) $item['component_item_id'];
+            $report = $latestReports[$itemId] ?? null;
+            $item['disposition'] = $report['disposition'] ?? null;
+            $item['latest_report_id'] = $report['report_id'] ?? null;
+            $item['inspected_at'] = $report['date_inspected'] ?? null;
+            // No run-level report yet, but the RM already passed Receiving
+            // Inspection → the MRP Check skips the analysis report for it.
+            $item['already_qc_approved'] = $report === null && isset($approvedFromReceiving[$itemId]);
+            $item['last_qc_passed_date'] = $approvedFromReceiving[$itemId] ?? null;
+            // Not lacking (frozen excess >= 0) → no purchase request exists for
+            // this component → nothing for QC to decide, no report needed.
+            $item['no_po_needed'] = $report === null && floatval($item['excess'] ?? 0) >= 0;
+            $item['requisition_status'] = $requisitions[$itemId]['status'] ?? null;
+            $item['supplier_order_id'] = $requisitions[$itemId]['supplier_order_id'] ?? null;
+        }
+        unset($item);
+        return $items;
+    }
+
+    /**
+     * Auto-complete the QC gate once every component of the run carries a
+     * final disposition (APPROVED / WAIVED / REJECTED — HOLD and uninspected
+     * keep the run open):
+     *   - Approved/Waived requisitions  → released ('requested')
+     *   - Rejected requisitions         → cancelled with a [QC] note
+     *   - Zero-lacking runs             → approval_status 'approved'
+     *   - Stock reserved only for Approved/Waived components
+     * Components with no run-level report are auto-approved when EITHER:
+     *   (a) their stock already PASSED Receiving Inspection, or
+     *   (b) they are not lacking (frozen excess >= 0) → no purchase request
+     *       exists, so there is nothing for QC to decide (No PO Needed).
+     * Returns ['complete' => bool, released, cancelled, reserved items, ...].
+     */
+    public function completeMrpRunCheck($runId) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $lock = $conn->prepare(
+                "SELECT run_id, mrp_ref, approval_status FROM mrp_runs WHERE run_id = :run_id FOR UPDATE"
+            );
+            $lock->execute(['run_id' => (int) $runId]);
+            $run = $lock->fetch(\PDO::FETCH_ASSOC);
+            if (!$run) throw new \RuntimeException('MRP run not found.');
+
+            // Latest disposition per component.
+            $stmt = $conn->prepare(
+                "SELECT component_item_id, disposition, report_id FROM qc_analysis_reports
+                 WHERE run_id = :run_id
+                 ORDER BY date_inspected ASC, report_id ASC"
+            );
+            $stmt->execute(['run_id' => (int) $runId]);
+            $latest = [];
+            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $latest[(int) $row['component_item_id']] = $row['disposition'];
+            }
+
+            $allItems = $conn->prepare(
+                "SELECT component_item_id, excess FROM mrp_run_items WHERE run_id = :run_id"
+            );
+            $allItems->execute(['run_id' => (int) $runId]);
+            $frozenExcess = [];
+            foreach ($allItems->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $frozenExcess[(int) $row['component_item_id']] = floatval($row['excess']);
+            }
+            $componentIds = array_keys($frozenExcess);
+
+            // Components without a run report whose stock already passed
+            // Receiving Inspection — auto-approved, no report needed.
+            $approvedFromReceiving = [];
+            $unreported = [];
+            foreach ($componentIds as $cid) {
+                if (!isset($latest[$cid])) $unreported[] = $cid;
+            }
+            if ($unreported) {
+                $placeholders = implode(',', array_fill(0, count($unreported), '?'));
+                $apStmt = $conn->prepare(
+                    "SELECT DISTINCT i.item_id
+                     FROM receiving_items ri
+                     JOIN items i ON ri.item_code = i.item_code
+                     WHERE ri.qc_status = 'PASSED' AND i.item_id IN ($placeholders)"
+                );
+                $apStmt->execute($unreported);
+                foreach ($apStmt->fetchAll(\PDO::FETCH_COLUMN) as $aid) {
+                    $approvedFromReceiving[(int) $aid] = true;
+                }
+            }
+
+            $final = ['APPROVED', 'WAIVED', 'REJECTED'];
+            $approvedIds = [];
+            $rejectedIds = [];
+            foreach ($componentIds as $cid) {
+                $disp = $latest[$cid] ?? null;
+                if ($disp === null && isset($approvedFromReceiving[$cid])) {
+                    $disp = 'APPROVED';   // quality-approved at Receiving Inspection
+                }
+                if ($disp === null && $frozenExcess[$cid] >= 0) {
+                    // Not lacking → no purchase request exists → nothing to
+                    // decide (No PO Needed) → counts as approved.
+                    $disp = 'APPROVED';
+                }
+                if ($disp === null || !in_array($disp, $final, true)) {
+                    $conn->rollBack();
+                    return ['complete' => false];
+                }
+                if ($disp === 'REJECTED') {
+                    $rejectedIds[] = $cid;
+                } else {
+                    $approvedIds[] = $cid;
+                }
+            }
+
+            $approverLabel = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'QC') . ' (qc)';
+
+            // Requisition-bearing runs: per-item release / cancel.
+            $released = 0;
+            $cancelled = 0;
+            if (empty($run['approval_status'])) {
+                foreach ($approvedIds as $cid) {
+                    $upd = $conn->prepare(
+                        "UPDATE supplier_orders SET status = 'requested', last_update = NOW(),
+                             remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks,'') = '' THEN '' ELSE ' | ' END, :note)
+                         WHERE mrp_run_id = :run_id AND item_id = :item_id AND `remove` = 0
+                           AND status = 'pending_qc_approval'"
+                    );
+                    $upd->execute([
+                        'run_id' => (int) $runId,
+                        'item_id' => $cid,
+                        'note' => ' [QC] Released after Raw Material Analysis — Approved/Waived by ' . $approverLabel . ' on ' . date('Y-m-d H:i'),
+                    ]);
+                    $released += $upd->rowCount();
+                }
+                foreach ($rejectedIds as $cid) {
+                    $upd = $conn->prepare(
+                        "UPDATE supplier_orders SET status = 'cancelled', last_update = NOW(),
+                             remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks,'') = '' THEN '' ELSE ' | ' END, :note)
+                         WHERE mrp_run_id = :run_id AND item_id = :item_id AND `remove` = 0
+                           AND status = 'pending_qc_approval'"
+                    );
+                    $upd->execute([
+                        'run_id' => (int) $runId,
+                        'item_id' => $cid,
+                        'note' => ' [QC] Rejected at Raw Material Analysis by ' . $approverLabel . ' on ' . date('Y-m-d H:i'),
+                    ]);
+                    $cancelled += $upd->rowCount();
+                }
+            }
+
+            // Reserve stock for Approved/Waived components only.
+            if (!empty($approvedIds)) {
+                $this->bookMrpRunAllocation($conn, $runId, $approvedIds);
+            }
+            $reserved = count($approvedIds);
+
+            // Zero-lacking runs complete on the run header.
+            if (!empty($run['approval_status'])) {
+                $conn->prepare(
+                    "UPDATE mrp_runs SET approval_status = 'approved' WHERE run_id = :run_id"
+                )->execute(['run_id' => (int) $runId]);
+            }
+
+            $conn->commit();
+            return [
+                'complete' => true,
+                'mrp_ref' => $run['mrp_ref'],
+                'released' => $released,
+                'cancelled' => $cancelled,
+                'reserved' => $reserved,
+                'zero_lacking' => !empty($run['approval_status']),
+            ];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Cancel the purchase requests this run generated while they are still
+     * unconverted (Requested / Draft). POs already converted to an active order
+     * (pending/processed), received, approved or rejected are deliberately NOT
+     * touched â€” they are real commitments that outlive the snapshot.
+     * Returns the number of orders cancelled.
+     */
+    public function cancelLinkedSupplierOrdersForRun($run_id) {
+        $sql = "UPDATE supplier_orders SET status = 'cancelled', last_update = NOW()
+                WHERE (mrp_run_id = :run_id
+                       OR remarks = CONCAT('Auto-generated from MRP Run #', :run_id2))
+                  AND LOWER(status) IN ('requested', 'draft', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval') AND `remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['run_id' => $run_id, 'run_id2' => $run_id]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Purge (soft delete) the requisitions this run generated that were never
+     * converted: Requested, Draft and already-Cancelled lines get remove = 1 so
+     * they disappear from the Purchasing PO screens entirely instead of piling
+     * up as dead Cancelled rows in History. Converted / received / rejected
+     * lines keep remove = 0 â€” they are real commitments that outlive the run.
+     * Returns the number of orders purged.
+     */
+    public function purgeUnfulfilledSupplierOrdersForRun($run_id) {
+        $sql = "UPDATE supplier_orders SET `remove` = 1, last_update = NOW()
+                WHERE (mrp_run_id = :run_id
+                       OR remarks = CONCAT('Auto-generated from MRP Run #', :run_id2))
+                  AND LOWER(status) IN ('requested', 'draft', 'cancelled', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval')
+                  AND `remove` = 0";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['run_id' => $run_id, 'run_id2' => $run_id]);
+        return $stmt->rowCount();
+    }
+
+    public function deleteMrpRun($run_id) {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            // 1. Identify every PO this run generated. Unconverted ones
+            //    (Requested/Draft/Cancelled) are purged below; anything already
+            //    converted / received / approved is preserved as-is.
+            $linkedOrders = $this->getLinkedSupplierOrdersForRun($run_id);
+            $preserved = 0;
+            foreach ($linkedOrders as $order) {
+                $status = strtolower(trim((string) ($order['status'] ?? '')));
+                if (!in_array($status, ['requested', 'draft', 'cancelled', 'pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval'], true)) {
+                    $preserved++;
+                }
+            }
+            $purged = $this->purgeUnfulfilledSupplierOrdersForRun($run_id);
+
+            // 2. Release the stock this run committed (qty_committed), so deleting a
+            //    snapshot does not leave permanently reserved ALLOCATED behind.
+            $releaseStmt = $conn->prepare(
+                "UPDATE inventory_balances
+                 SET qty_allocated = GREATEST(0, qty_allocated - :qty)
+                 WHERE item_id = :item_id AND site_code = :site_code"
+            );
+            foreach ($this->getMrpRunItems($run_id) as $runItem) {
+                $qty = floatval($runItem['qty_committed'] ?? 0);
+                if ($qty > 0) {
+                    $releaseStmt->execute(['qty' => $qty, 'item_id' => $runItem['component_item_id'], 'site_code' => self::DEFAULT_SITE_CODE]);
+                }
+            }
+
+            // 3. Remove the run (mrp_run_items goes with it via ON DELETE CASCADE).
+            $runStmt = $conn->prepare("DELETE FROM mrp_runs WHERE run_id = :run_id");
+            $runStmt->execute(['run_id' => $run_id]);
+
+            $conn->commit();
+
+            $message = "MRP Run #{$run_id} deleted.";
+            if ($purged > 0) {
+                $message .= " {$purged} unfulfilled purchase request(s) removed.";
+            }
+            if ($preserved > 0) {
+                $message .= " {$preserved} active PO(s) left untouched.";
+            }
+            return ['success' => true, 'purged' => $purged, 'preserved' => $preserved, 'message' => $message];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    public function getAllMrpRuns() {
+        // LEFT JOINs: FG/customer-target runs have no purchase order, and the
+        // customer may be unset ("All Customers") â€” they must still be listed.
+        $sql = "SELECT mr.*, u.full_name AS user_name,
+                       po.customer_po_number, po.total_quantity, po.produced_quantity, po.delivered_quantity,
+                       c.customer_name, c.customer_code
+                FROM mrp_runs mr
+                JOIN users u ON mr.user_id = u.user_id
+                LEFT JOIN purchase_orders po ON mr.po_id = po.po_id
+                LEFT JOIN customers c ON mr.customer_id = c.customer_id
+                ORDER BY mr.date_created DESC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute();
+        return $this->deriveMrpRunStatuses($stmt->fetchAll());
+    }
+
+    /**
+     * Approval-state badge data for MRP history rows, derived from the run's
+     * linked requisition statuses (drafts born pending_whse_approval). Worst?
+     * No — most relevant: the furthest stage any linked requisition has
+     * reached decides the run badge, except pending stages which always dominate
+     * so partially approved runs stay visible as awaiting approval.
+     * Returns each run with ['approval_label', 'approval_badge', 'approval_statuses'].
+     */
+    public function deriveMrpRunStatuses(array $runs) {
+        $priority = [
+            'pending_whse_approval'     => ['label' => 'For Approval (WHSE Admin)',        'badge' => 'bg-warning text-dark',        'p' => 0],
+            'pending_sysadmin_approval' => ['label' => 'For Approval (System Admin)',      'badge' => 'bg-info text-dark',           'p' => 0],
+            'pending_qc_approval'       => ['label' => 'For Approval (QC Admin)',          'badge' => 'bg-primary',                  'p' => 0],
+            'pending_admin_approval'    => ['label' => 'For Approval (Admin · PO Draft)',  'badge' => 'bg-info text-dark',           'p' => 1],
+            'requested'                 => ['label' => 'Approved — In Procurement (Req.)', 'badge' => 'bg-success',                  'p' => 2],
+            'pending'                   => ['label' => 'Approved — Active PO',             'badge' => 'bg-primary',                  'p' => 3],
+            'processed'                 => ['label' => 'Approved — Active PO',             'badge' => 'bg-primary',                  'p' => 3],
+            'partially_received'        => ['label' => 'Approved — Partially Received',    'badge' => 'bg-secondary',                'p' => 4],
+            'For Inspection'            => ['label' => 'Approved — For QC Inspection',     'badge' => 'bg-primary',                  'p' => 4],
+            'PO_Created'                => ['label' => 'Approved — PO Consolidated',       'badge' => 'bg-light text-dark border',   'p' => 5],
+            'received'                  => ['label' => 'Approved — Fully Received',        'badge' => 'bg-success',                  'p' => 6],
+            'rejected'                  => ['label' => 'Rejected',                         'badge' => 'bg-danger',                   'p' => 7],
+            'cancelled'                 => ['label' => 'Cancelled / Rejected',             'badge' => 'bg-dark',                     'p' => 7],
+        ];
+        // Zero-lacking runs: gate progress lives on mrp_runs.approval_status.
+        $runLevel = [
+            'pending_whse_approval'     => ['label' => 'For Approval (WHSE Admin)',        'badge' => 'bg-warning text-dark'],
+            'pending_sysadmin_approval' => ['label' => 'For Approval (System Admin)',      'badge' => 'bg-info text-dark'],
+            'pending_qc_approval'       => ['label' => 'For Approval (QC Admin)',          'badge' => 'bg-primary'],
+            'approved'                  => ['label' => 'Approved — No Purchase Requests',  'badge' => 'bg-success'],
+            'cancelled'                 => ['label' => 'Cancelled / Rejected',             'badge' => 'bg-dark'],
+        ];
+        foreach ($runs as $idx => $run) {
+            if (!empty($run['approval_status'])) {
+                $meta = $runLevel[$run['approval_status']] ?? ['label' => ucfirst($run['approval_status']), 'badge' => 'bg-secondary'];
+                $runs[$idx]['approval_label'] = $meta['label'];
+                $runs[$idx]['approval_badge'] = $meta['badge'];
+                $runs[$idx]['approval_statuses'] = [$run['approval_status']];
+                continue;
+            }
+            $statuses = [];
+            foreach ($this->getLinkedSupplierOrdersForRun($run['run_id']) as $order) {
+                $statuses[strtolower(trim((string) $order['status']))] = true;
+            }
+            if (empty($statuses)) {
+                $runs[$idx]['approval_label'] = 'No Requisitions';
+                $runs[$idx]['approval_badge'] = 'bg-secondary-subtle text-secondary';
+                $runs[$idx]['approval_statuses'] = [];
+                continue;
+            }
+            $best = null;
+            foreach ($statuses as $status => $_) {
+                $meta = $priority[$status] ?? ['label' => ucfirst($status), 'badge' => 'bg-secondary', 'p' => 9];
+                if ($best === null || $meta['p'] < $best['p'] || ($meta['p'] === $best['p'] && $meta['p'] === 0)) {
+                    $best = $meta;
+                }
+            }
+            $runs[$idx]['approval_label'] = $best['label'];
+            $runs[$idx]['approval_badge'] = $best['badge'];
+            $runs[$idx]['approval_statuses'] = array_keys($statuses);
+        }
+        return $runs;
+    }
+
+    public function getMrpRunSnapshotData($run_id) {
+        $conn = self::getConnection();
+
+        $run = $conn->prepare("SELECT mr.*, u.full_name AS user_name
+                FROM mrp_runs mr
+                JOIN users u ON mr.user_id = u.user_id
+                WHERE mr.run_id = :run_id");
+        $run->execute(['run_id' => $run_id]);
+        $runRow = $run->fetch();
+        if (!$runRow) return false;
+
+        // FG-based runs (po_id NULL) still need a printable snapshot — build a
+        // lightweight header from the run + customer + BOM instead of a PO.
+        $poHeader = null;
+        if (!empty($runRow['po_id'])) {
+            $poStmt = $conn->prepare("SELECT po.*, c.customer_name, c.customer_code
+                    FROM purchase_orders po
+                    JOIN customers c ON po.customer_id = c.customer_id
+                    WHERE po.po_id = :po_id");
+            $poStmt->execute(['po_id' => $runRow['po_id']]);
+            $poHeader = $poStmt->fetch();
+            if (!$poHeader) return false;
+            $allPoItems = $this->getPOItemsWithBOM($runRow['po_id']);
+        } else {
+            $customerName = '';
+            $customerCode = '';
+            if (!empty($runRow['customer_id'])) {
+                $cStmt = $conn->prepare("SELECT customer_name, customer_code FROM customers WHERE customer_id = :id");
+                $cStmt->execute(['id' => $runRow['customer_id']]);
+                $cust = $cStmt->fetch(\PDO::FETCH_ASSOC);
+                if ($cust) {
+                    $customerName = $cust['customer_name'];
+                    $customerCode = $cust['customer_code'];
+                }
+            }
+            $poHeader = [
+                'po_id' => null,
+                'customer_po_number' => $runRow['mrp_ref'] ?? ('MRP-#' . $run_id),
+                'customer_name' => $customerName,
+                'customer_code' => $customerCode,
+                'production_type' => '',
+            ];
+            $allPoItems = [];
+        }
+
+        $snapshotItems = $this->getMrpRunItems($run_id);
+
+        $batchMeta = [];
+        foreach ($allPoItems as $poi) {
+            if (empty($poi['bom_id'])) continue;
+            $fillVolume = floatval($poi['fill_volume'] ?? $poi['batch_qty'] ?? 1) ?: 1;
+            $uom = $poi['uom'] ?? $poi['batch_uom'] ?? 'PCS';
+            $divisor = floatval($poi['batch_unit_divisor'] ?? 1000) ?: 1000;
+            $isLegacy = !empty($poi['is_legacy_formula']);
+            $targetQty = floatval($poi['quantity']);
+            $batchMeta[$poi['item_id']] = [
+                'target_qty' => $poi['quantity'],
+                'item_uom' => $poi['item_uom'],
+                'fill_volume' => $fillVolume,
+                'uom' => $uom,
+                'batch_unit_divisor' => $divisor,
+                'is_legacy_formula' => $isLegacy,
+                'bom_code' => $poi['bom_code'] ?? '',
+                'is_default' => !empty($poi['is_default'] ?? 0),
+                // Legacy display keys (lot-based)
+                'batch_qty' => $fillVolume,
+                'batch_uom' => $uom,
+                'batches_needed' => $isLegacy ? ($targetQty / $fillVolume) : 0,
+                'bulk_batch' => $isLegacy ? 0 : (($targetQty * $fillVolume) / $divisor),
+                'fg_code' => $poi['item_code'],
+                'fg_name' => $poi['item_description'],
+            ];
+        }
+        // FG-based run: pull the BOM meta + FG identity from the run header.
+        if (empty($batchMeta) && empty($runRow['po_id']) && !empty($runRow['fg_item_id'])) {
+            $fgStmt = $conn->prepare("SELECT item_code, item_description, item_uom FROM items WHERE item_id = :id");
+            $fgStmt->execute(['id' => $runRow['fg_item_id']]);
+            $fg = $fgStmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+            $fillVolume = 1;
+            $uom = $fg['item_uom'] ?? 'PCS';
+            $divisor = 1000;
+            $isLegacy = 0;
+            if (!empty($runRow['bom_id'])) {
+                $bomStmt = $conn->prepare("SELECT b.batch_qty AS fill_volume, b.batch_uom AS uom, b.batch_unit_divisor, b.is_legacy_formula,
+                        b.bom_code, b.is_default
+                    FROM fg_boms b WHERE b.id = :id");
+                $bomStmt->execute(['id' => $runRow['bom_id']]);
+                if ($bom = $bomStmt->fetch(\PDO::FETCH_ASSOC)) {
+                    $fillVolume = floatval($bom['fill_volume'] ?? 1) ?: 1;
+                    $uom = $bom['uom'] ?: $uom;
+                    $divisor = floatval($bom['batch_unit_divisor'] ?? 1000) ?: 1000;
+                    $isLegacy = !empty($bom['is_legacy_formula']);
+                }
+            }
+            $targetQty = floatval($runRow['target_qty'] ?? 0);
+            $batchMeta[$runRow['fg_item_id']] = [
+                'target_qty' => $runRow['target_qty'],
+                'item_uom' => $fg['item_uom'] ?? '',
+                'fill_volume' => $fillVolume,
+                'uom' => $uom,
+                'batch_unit_divisor' => $divisor,
+                'is_legacy_formula' => $isLegacy,
+                'bom_code' => $bom['bom_code'] ?? '',
+                'is_default' => !empty($bom['is_default'] ?? 0),
+                'batch_qty' => $fillVolume,
+                'batch_uom' => $uom,
+                'batches_needed' => $isLegacy ? ($targetQty / $fillVolume) : 0,
+                'bulk_batch' => $isLegacy ? 0 : (($targetQty * $fillVolume) / $divisor),
+                'fg_code' => $fg['item_code'] ?? ($runRow['fg_code'] ?? ''),
+                'fg_name' => $fg['item_description'] ?? '',
+            ];
+        }
+
+        $sectionsGrouped = [];
+        foreach ($snapshotItems as $item) {
+            $fgId = $item['fg_item_id'];
+            if (!isset($sectionsGrouped[$fgId])) {
+                $meta = $batchMeta[$fgId] ?? [
+                    'target_qty' => 0, 'item_uom' => '', 'fill_volume' => 1, 'uom' => 'PCS',
+                    'batch_unit_divisor' => 1000, 'is_legacy_formula' => 0,
+                    'bom_code' => '', 'is_default' => 0,
+                    'batch_qty' => 1, 'batch_uom' => 'PCS', 'batches_needed' => 0, 'bulk_batch' => 0,
+                    'fg_code' => $item['fg_code'], 'fg_name' => $item['fg_name'],
+                ];
+                $sectionsGrouped[$fgId] = [
+                    'fg_item_id' => $fgId,
+                    'fg_code' => $meta['fg_code'],
+                    'fg_name' => $meta['fg_name'],
+                    'target_qty' => $meta['target_qty'],
+                    'item_uom' => $meta['item_uom'],
+                    'fill_volume' => $meta['fill_volume'],
+                    'uom' => $meta['uom'],
+                    'batch_unit_divisor' => $meta['batch_unit_divisor'],
+                    'is_legacy_formula' => $meta['is_legacy_formula'],
+                    'bom_code' => $meta['bom_code'] ?? '',
+                    'is_default' => !empty($meta['is_default'] ?? 0),
+                    'batch_qty' => $meta['batch_qty'],
+                    'batch_uom' => $meta['batch_uom'],
+                    'batches_needed' => $meta['batches_needed'],
+                    'bulk_batch' => $meta['bulk_batch'],
+                    'components' => [],
+                ];
+            }
+            $sectionsGrouped[$fgId]['components'][] = [
+                'component_item_id' => $item['component_item_id'],
+                'item_code' => $item['component_code'],
+                'item_description' => $item['component_name'],
+                'item_uom' => $item['component_uom'],
+                'category' => $item['component_type'] ?? '-',
+                'total_reqt' => floatval($item['total_reqt']),
+                'soh' => floatval($item['soh']),
+                'allocated' => floatval($item['allocated']),
+                'pending' => floatval($item['pending']),
+                // Frozen rows carry no per-supplier split; pending itself is
+                // the Pending PO/RR figure. (Was pending - allocated, which
+                // only ever evaluated to 0 while pending duplicated allocated.)
+                'supplier_pending' => 0,
+                'excess' => floatval($item['excess']),
+                'remarks' => $item['remarks'],
+            ];
+        }
+        $mrpSections = array_values($sectionsGrouped);
+
+        $consolidatedMap = [];
+        foreach ($mrpSections as $section) {
+            foreach ($section['components'] as $row) {
+                $key = $row['item_code'];
+                if (!isset($consolidatedMap[$key])) {
+                    $consolidatedMap[$key] = $row;
+                } else {
+                    $consolidatedMap[$key]['total_reqt'] += $row['total_reqt'];
+                    $consolidatedMap[$key]['soh'] = $row['soh'];
+                    $consolidatedMap[$key]['allocated'] += $row['allocated'];
+                    $consolidatedMap[$key]['pending'] += $row['pending'];
+                    $consolidatedMap[$key]['supplier_pending'] = ($consolidatedMap[$key]['supplier_pending'] ?? 0) + ($row['supplier_pending'] ?? 0);
+                    $consolidatedMap[$key]['excess'] = ($consolidatedMap[$key]['soh'] - $consolidatedMap[$key]['allocated']) - $consolidatedMap[$key]['total_reqt'] + ($consolidatedMap[$key]['supplier_pending'] ?? 0);
+                    if ($consolidatedMap[$key]['excess'] < 0) {
+                        $consolidatedMap[$key]['remarks'] = 'LACKING';
+                    }
+                }
+            }
+        }
+        $consolidated = array_values($consolidatedMap);
+
+        return [
+            'po' => $poHeader,
+            'mrpSections' => $mrpSections,
+            'consolidated' => $consolidated,
+            'userName' => $runRow['user_name'],
+            'userDept' => $_SESSION['department'] ?? '',
+            'snapshotDate' => $runRow['date_created'],
+            'runId' => $run_id,
+            'mrpRef' => $runRow['mrp_ref'] ?? ('MRP-#' . $run_id),
+        ];
+    }
+
+    // ─── Stock In/Out (stock_movements ledger) ─────────────────────────────────
+
+    /** Purchasing POs that can be referenced for a stock IN entry. */
+    public function getStockInPoOptions() {
+        $sql = "SELECT so.supplier_order_id, so.po_ref, so.supplier_name,
+                       i.item_code, i.item_description, i.item_id, i.item_uom
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                WHERE so.`remove` = 0
+                  AND so.status NOT IN ('cancelled', 'rejected')
+                GROUP BY so.supplier_order_id
+                ORDER BY so.supplier_order_id DESC
+                LIMIT 200";
+        return self::getConnection()->query($sql)->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    /** Recent stock movements (newest first). */
+    public function getStockMovements($limit = 50) {
+        $sql = "SELECT sm.*, i.item_code, i.item_description, i.item_uom, u.full_name AS created_by_name
+                FROM stock_movements sm
+                JOIN items i ON sm.item_id = i.item_id
+                LEFT JOIN users u ON sm.created_by = u.user_id
+                ORDER BY sm.date_created DESC, sm.movement_id DESC
+                LIMIT " . (int) $limit;
+        return self::getConnection()->query($sql)->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Insert one stock movement row. The SOH delta is applied separately by
+     * ItemImportModel::adjustSohDelta inside the controller's flow.
+     */
+    public function recordStockMovement(array $data) {
+        $sql = "INSERT INTO stock_movements (movement_type, item_id, site_code, qty, reference_type, reference_no, remarks, created_by)
+                VALUES (:movement_type, :item_id, :site_code, :qty, :reference_type, :reference_no, :remarks, :created_by)";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute([
+            'movement_type' => $data['movement_type'],
+            'item_id' => (int) $data['item_id'],
+            'site_code' => $data['site_code'],
+            'qty' => (float) $data['qty'],
+            'reference_type' => $data['reference_type'] ?? null,
+            'reference_no' => $data['reference_no'] ?? null,
+            'remarks' => $data['remarks'] ?? null,
+            'created_by' => $data['created_by'] ?? null,
+        ]);
+        return self::getConnection()->lastInsertId();
+    }
+
+    /** Purchasing-PO status counts for the procurement dashboard. */
+    public function getProcurementStatusCounts() {
+        $byStatus = [];
+        foreach (self::getConnection()->query(
+            "SELECT status, COUNT(*) AS c FROM supplier_orders WHERE `remove` = 0 GROUP BY status"
+        )->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $byStatus[$row['status']] = (int) $row['c'];
+        }
+        return [
+            'requested' => $byStatus['requested'] ?? 0,
+            'processed' => $byStatus['processed'] ?? 0,
+            'partially_received' => $byStatus['partially_received'] ?? 0,
+            'received' => $byStatus['received'] ?? 0,
+            'all' => array_sum($byStatus),
+        ];
+    }
+
 }

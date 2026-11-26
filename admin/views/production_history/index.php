@@ -103,10 +103,13 @@
                         <?= intval($h['computed_prev_lot_qty'] ?? $h['previous_quantity'] ?? 0) ?>
                     </td>
                     <td>
-                        <span class="text-success">+<?= $h['added_quantity'] ?></span>
+                        <span class="text-success">+<?= formatQty($h['added_quantity']) ?></span>
+                        <?php if (!empty($h['date_edited']) && $h['old_added_quantity'] !== null): ?>
+                            <br><small class="text-muted">(old: +<?= $h['old_added_quantity'] ?>)</small>
+                        <?php endif; ?>
                     </td>
                     <td><strong><?= intval($h['computed_new_lot_qty'] ?? $h['new_quantity'] ?? 0) ?></strong></td>
-                    <td><?= $h['computed_po_qty'] ?? 0 ?></td>
+                    <td><?= formatQty($h['computed_po_qty'] ?? 0) ?></td>
                     <td><?= htmlspecialchars($h['full_name'] ?? '-') ?></td>
                     <td>
                         <?php if (!empty($h['qc_remark'])): ?>
@@ -160,8 +163,8 @@
                         </button>
                         <a href="?controller=admin&action=deleteProductionHistory&id=<?= $h['history_id'] ?>"
                            class="btn btn-sm btn-outline-danger"
-                           onclick="return confirm('Permanently delete this production entry? Its added quantity will be revoked from Stock on Hand and the lot will be purged from tracking and DR availability.')"
-                           title="Permanently delete this entry and revoke its stock">
+                           data-confirm="Delete this production entry and roll back its quantity?"
+                           title="Delete this entry and undo its impact">
                             <i class="bi bi-trash"></i>
                         </a>
                     </td>
@@ -369,9 +372,9 @@ function previewEditRecord() {
     var newLot = document.getElementById('editNewLot').value.trim();
     var newQty = parseInt(document.getElementById('editNewQty').value);
 
-    if (!newItemId) { alert('Please select an item.'); return; }
-    if (!newLot) { alert('Please enter a lot number.'); return; }
-    if (!newQty || newQty <= 0) { alert('Please enter a valid quantity.'); return; }
+    if (!newItemId) { Dlg.alert('Please select an item.'); return; }
+    if (!newLot) { Dlg.alert('Please enter a lot number.'); return; }
+    if (!newQty || newQty <= 0) { Dlg.alert('Please enter a valid quantity.'); return; }
 
     document.getElementById('prevHistId').textContent = historyId;
     document.getElementById('prevNewItem').textContent = newItemText;
@@ -400,9 +403,9 @@ function saveEditRecord() {
         if (data.success) {
             location.reload();
         } else {
-            alert(data.error || data.message || 'Failed to update record.');
+            Dlg.alert(data.error || data.message || 'Failed to update record.');
         }
-    }).catch(function() { alert('An error occurred.'); });
+    }).catch(function() { Dlg.alert('An error occurred.'); });
 }
 
 document.getElementById('confirmEditBtn').addEventListener('click', saveEditRecord);
@@ -450,3 +453,4 @@ document.querySelectorAll('.sortable').forEach(th => {
     });
 });
 </script>
+

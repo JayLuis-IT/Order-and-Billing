@@ -41,13 +41,14 @@
                     </div>
                     <div class="col-md-6 mb-3">
                         <label class="form-label">Department</label>
-                        <select name="department" class="form-select" required>
+                        <select name="department" class="form-select filter-select" required>
                             <option value="">Select</option>
                             <option value="warehouse" <?= ($old['department'] ?? '') == 'warehouse' ? 'selected' : '' ?>>Warehouse</option>
                             <option value="production" <?= ($old['department'] ?? '') == 'production' ? 'selected' : '' ?>>Production</option>
                             <option value="finance" <?= ($old['department'] ?? '') == 'finance' ? 'selected' : '' ?>>Finance</option>
                             <option value="qc" <?= ($old['department'] ?? '') == 'qc' ? 'selected' : '' ?>>QC</option>
                             <option value="qa" <?= ($old['department'] ?? '') == 'qa' ? 'selected' : '' ?>>QA</option>
+                            <option value="rnd" <?= ($old['department'] ?? '') == 'rnd' ? 'selected' : '' ?>>R&D</option>
                         </select>
                     </div>
                 </div>
@@ -82,5 +83,6 @@
         </div>
     </div>
     <script src="public/js/bootstrap.bundle.min.js"></script>
+    <script src="public/js/app.js"></script>
 </body>
 </html>

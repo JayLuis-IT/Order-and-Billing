@@ -141,13 +141,13 @@
                         <?php if ($hasLotItems): ?>
                             <?php foreach ($lotItems as $idx => $li): ?>
                                 <?= $idx > 0 ? '<hr class="my-1 border-secondary">' : '' ?>
-                                <?= $li['qty'] ?? 0 ?>
+                                <?= formatQty($li['qty'] ?? 0) ?>
                                 <?php if (isset($oldQtyMap[strval($li['lot_id'] ?? '')])): ?>
-                                    <br><small style="color:#e6a800;font-weight:bold;">(old: <?= $oldQtyMap[strval($li['lot_id'])] ?>)</small>
+                                    <br><small style="color:#e6a800;font-weight:bold;">(old: <?= formatQty($oldQtyMap[strval($li['lot_id'])]) ?>)</small>
                                 <?php endif; ?>
                             <?php endforeach; ?>
                         <?php else: ?>
-                            <?= $d['delivery_quantity'] ?? 0 ?>
+                            <?= formatQty($d['delivery_quantity'] ?? 0) ?>
                             <?php if (!empty($oldQtyMap)): ?>
                                 <?php $firstOld = reset($oldQtyMap); ?>
                                 <br><small style="color:#e6a800;font-weight:bold;">(old: <?= $firstOld ?>)</small>
@@ -175,7 +175,7 @@
                                     $caseParts[] = htmlspecialchars($desc) . ': ' . floor($info['qty'] / $c) . ' CS';
                                 }
                             }
-                            echo !empty($caseParts) ? implode('<br>', $caseParts) : '<span class="text-muted">—</span>';
+                            echo !empty($caseParts) ? implode('<br>', $caseParts) : '<span class="text-muted">â€”</span>';
                         } else {
                             $conv = $d['actual_uom_conversion'] ?? $d['uom_conversion'] ?? null;
                             $itemUom = $d['item_uom'] ?? '';
@@ -183,7 +183,7 @@
                             if ($conv && $itemUom !== 'CS') {
                                 echo htmlspecialchars($desc) . ': ' . floor(($d['delivery_quantity'] ?? 0) / $conv) . ' CS';
                             } else {
-                                echo '<span class="text-muted">—</span>';
+                                echo '<span class="text-muted">â€”</span>';
                             }
                         }
                         ?>
@@ -234,7 +234,7 @@
                         </button>
                         <a href="?controller=admin&action=deleteDelivery&id=<?= $d['delivery_id'] ?>"
                            class="btn btn-sm btn-outline-danger"
-                           onclick="return confirm('Delete this delivery and roll back its quantities?')"
+                           data-confirm="Delete this delivery and roll back its quantities?"
                            title="Delete delivery and undo its impact">
                             <i class="bi bi-trash"></i>
                         </a>
@@ -514,7 +514,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 })
                 .catch(function(error) {
                     console.error('Error:', error);
-                    alert('Failed to load PO details: ' + error.message);
+                    Dlg.alert('Failed to load PO details: ' + error.message);
                 });
         });
     });
@@ -731,14 +731,14 @@ document.getElementById('editDeliveryForm').addEventListener('submit', function(
     .then(function(data) {
         if (data.success) {
             bootstrap.Modal.getInstance(document.getElementById('editDeliveryModal')).hide();
-            alert('Delivery updated successfully!');
+            Dlg.alert('Delivery updated successfully!');
             location.reload();
         } else {
-            alert('Error: ' + (data.error || 'Failed to update delivery'));
+            Dlg.alert('Error: ' + (data.error || 'Failed to update delivery'));
         }
     })
     .catch(function(err) {
-        alert('Error updating delivery: ' + err.message);
+        Dlg.alert('Error updating delivery: ' + err.message);
     });
 });
 </script>
