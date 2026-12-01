@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -278,10 +278,8 @@
                     </div>
                 <?php endif; ?>
                 <?php if (isset($_SESSION['error'])): ?>
-                    <div class="alert alert-danger alert-dismissible fade show">
-                        <i class="bi bi-exclamation-circle me-2"></i><?= $_SESSION['error']; unset($_SESSION['error']); ?>
-                        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-                    </div>
+                    <script>Dlg.toast(<?= json_encode($_SESSION['error']) ?>, 'error');</script>
+                    <?php unset($_SESSION['error']); ?>
                 <?php endif; ?>
                 <?php if (!empty($reportsCount) && $reportsCount > 0 && basename($_SERVER['PHP_SELF'] ?? '') !== 'index.php'): ?>
                     <div class="alert alert-warning alert-dismissible fade show" role="alert">

@@ -92,4 +92,18 @@ class NotificationModel extends BaseModel {
         $stmt->execute(['days' => $daysOld]);
         return $stmt->rowCount();
     }
+
+    public static function hasUnreadWithTitle($title, $targetDepartment) {
+        $conn = self::getConnection();
+        $sql = "SELECT COUNT(*)
+                FROM notifications n
+                WHERE n.title = :title
+                  AND n.target_department = :department
+                  AND n.notification_id NOT IN (
+                      SELECT nr.notification_id FROM notification_reads nr
+                  )";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(['title' => $title, 'department' => $targetDepartment]);
+        return ((int) $stmt->fetchColumn()) > 0;
+    }
 }

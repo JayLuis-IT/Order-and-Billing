@@ -274,6 +274,7 @@ CREATE TABLE IF NOT EXISTS `fg_boms` (
   `batch_qty` decimal(15,4) NOT NULL DEFAULT 1.0000,
   `batch_uom` varchar(20) NOT NULL DEFAULT 'PCS',
   `batch_unit_divisor` decimal(15,4) NOT NULL DEFAULT 1000.0000,
+  `standard_batch_qty` decimal(15,4) DEFAULT NULL,
   `is_legacy_formula` tinyint(1) NOT NULL DEFAULT 0,
   `status` enum('active','inactive') NOT NULL DEFAULT 'active',
   `is_default` tinyint(1) NOT NULL DEFAULT 0,

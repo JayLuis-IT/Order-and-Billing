@@ -8,6 +8,8 @@
  *   Dlg.alert(msg)              -> Promise (fire-and-forget, same as alert)
  *   Dlg.confirm(msg, opts?)     -> Promise<boolean>
  *   Dlg.prompt(title, opts?)    -> Promise<string|null>  (trimmed; '' rejected)
+ *   Dlg.toast(msg, kind?)       -> top-end toast; kind 'error' (red) |
+ *                                  'warning' (yellow) | 'success' (green)
  *
  *   data-confirm="Message"      on an <a> or a submit <button>/<input>:
  *   the click is intercepted, a SweetAlert Yes/Cancel is shown, and the
@@ -109,6 +111,35 @@
                 }
                 return v;
             });
+        },
+
+        /**
+         * Top-end toast, styled per kind:
+         *   error   -> red background (#f8d7da / #58151c)
+         *   warning -> yellow background (#fff3cd / #664d03)
+         *   success -> green background (#d1e7dd / #0f5132)
+         *   info    -> light neutral
+         * Auto-dismisses after 6s with a progress bar; stacked toasts are
+         * fine because SweetAlert2 queues them.
+         */
+        toast: function (msg, kind) {
+            if (typeof Swal === 'undefined') { window.alert(String(msg == null ? '' : msg)); return Promise.resolve(); }
+            var palette = {
+                error:   { background: '#f8d7da', color: '#58151c', iconColor: '#58151c', icon: 'error' },
+                warning: { background: '#fff3cd', color: '#664d03', iconColor: '#664d03', icon: 'warning' },
+                success: { background: '#d1e7dd', color: '#0f5132', iconColor: '#0f5132', icon: 'success' },
+                info:    { background: '#e2e8f0', color: '#334155', iconColor: '#334155', icon: 'info' }
+            };
+            var style = palette[kind] || palette.info;
+            return Swal.mixin({
+                toast: true,
+                position: 'top-end',
+                showConfirmButton: false,
+                timer: 6000,
+                timerProgressBar: true
+            }).fire(Object.assign({
+                title: String(msg == null ? '' : msg)
+            }, style));
         }
     };
 

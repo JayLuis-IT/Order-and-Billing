@@ -69,7 +69,7 @@ class BomModel extends BaseModel {
      * Formulations are told apart by their BOM code — there is no separate
      * variant/formulation name.
      */
-    public function create($fgItemId, $bomCode, $fillVolume = 1.0, $uom = 'PCS', $batchUnitDivisor = 1000, $isLegacy = false, $customerId = null, $status = 'active') {
+    public function create($fgItemId, $bomCode, $fillVolume = 1.0, $uom = 'PCS', $batchUnitDivisor = 1000, $isLegacy = false, $customerId = null, $status = 'active', $standardBatchQty = null) {
         $conn = self::getConnection();
 
         $activeStatus = $status === 'inactive' ? 'inactive' : 'active';
@@ -83,8 +83,8 @@ class BomModel extends BaseModel {
         }
         $bomType = $isDefault ? 'Primary' : 'Alternative';
 
-        $sql = "INSERT INTO {$this->table} (fg_item_id, customer_id, bom_code, batch_qty, batch_uom, batch_unit_divisor, is_legacy_formula, status, is_default, bom_type)
-                VALUES (:fg_item_id, :customer_id, :bom_code, :batch_qty, :batch_uom, :batch_unit_divisor, :is_legacy_formula, :status, :is_default, :bom_type)";
+        $sql = "INSERT INTO {$this->table} (fg_item_id, customer_id, bom_code, batch_qty, batch_uom, batch_unit_divisor, standard_batch_qty, is_legacy_formula, status, is_default, bom_type)
+                VALUES (:fg_item_id, :customer_id, :bom_code, :batch_qty, :batch_uom, :batch_unit_divisor, :standard_batch_qty, :is_legacy_formula, :status, :is_default, :bom_type)";
         $stmt = $conn->prepare($sql);
         $stmt->execute([
             'fg_item_id' => $fgItemId,
@@ -93,6 +93,7 @@ class BomModel extends BaseModel {
             'batch_qty' => $fillVolume > 0 ? $fillVolume : 1.0,
             'batch_uom' => $uom ?: 'PCS',
             'batch_unit_divisor' => $batchUnitDivisor > 0 ? $batchUnitDivisor : 1000,
+            'standard_batch_qty' => $standardBatchQty !== null && floatval($standardBatchQty) > 0 ? floatval($standardBatchQty) : null,
             'is_legacy_formula' => $isLegacy ? 1 : 0,
             'status' => $activeStatus,
             'is_default' => $isDefault,
@@ -208,13 +209,14 @@ class BomModel extends BaseModel {
      *                            formula flag is cleared. Import passes false so
      *                            the flag and header basis are preserved.
      */
-    public function update($id, $fgItemId, $bomCode, $fillVolume = 1.0, $uom = 'PCS', $batchUnitDivisor = 1000, $markNonLegacy = true, $customerId = null, $status = null) {
+    public function update($id, $fgItemId, $bomCode, $fillVolume = 1.0, $uom = 'PCS', $batchUnitDivisor = 1000, $markNonLegacy = true, $customerId = null, $status = null, $standardBatchQty = null) {
         $sql = "UPDATE {$this->table}
                 SET fg_item_id = :fg_item_id,
                     bom_code = :bom_code,
                     batch_qty = :batch_qty,
                     batch_uom = :batch_uom,
-                    batch_unit_divisor = :batch_unit_divisor" .
+                    batch_unit_divisor = :batch_unit_divisor,
+                    standard_batch_qty = :standard_batch_qty" .
                 ($markNonLegacy ? ", is_legacy_formula = 0" : "") .
                 ($customerId !== null ? ", customer_id = :customer_id" : "") .
                 ($status !== null ? ", status = :status" : "") .
@@ -226,6 +228,7 @@ class BomModel extends BaseModel {
             'batch_qty' => $fillVolume > 0 ? $fillVolume : 1.0,
             'batch_uom' => $uom ?: 'PCS',
             'batch_unit_divisor' => $batchUnitDivisor > 0 ? $batchUnitDivisor : 1000,
+            'standard_batch_qty' => $standardBatchQty !== null && floatval($standardBatchQty) > 0 ? floatval($standardBatchQty) : null,
         ];
         if ($customerId !== null) {
             $params['customer_id'] = $customerId !== '' ? $customerId : null;

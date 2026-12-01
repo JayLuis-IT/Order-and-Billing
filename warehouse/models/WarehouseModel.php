@@ -3895,7 +3895,7 @@ class WarehouseModel extends BaseModel {
         $sql = "SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.customer_id,
                        b.id AS bom_id, b.bom_code,
                        b.batch_qty AS fill_volume, b.batch_uom AS uom,
-                       b.batch_unit_divisor, b.is_legacy_formula
+                       b.batch_unit_divisor, b.standard_batch_qty, b.is_legacy_formula
                 FROM items i
                 INNER JOIN fg_boms b ON b.fg_item_id = i.item_id
                 INNER JOIN (
@@ -3929,7 +3929,7 @@ class WarehouseModel extends BaseModel {
     public function getBomForFg($fgItemId, $bomId = null, $customerId = null) {
         $select = "SELECT b.id AS bom_id, b.bom_code,
                        b.batch_qty AS fill_volume, b.batch_uom AS uom,
-                       b.batch_unit_divisor, b.is_legacy_formula, b.is_default,
+                       b.batch_unit_divisor, b.standard_batch_qty, b.is_legacy_formula, b.is_default,
                        b.customer_id AS bom_customer_id,
                        i.item_id AS fg_item_id, i.item_code AS fg_code,
                        i.item_description AS fg_name, i.item_uom,
@@ -3977,7 +3977,7 @@ class WarehouseModel extends BaseModel {
     public function getItemBoms($fgItemId, $customerId = null) {
         $sql = "SELECT b.id AS bom_id, b.bom_code,
                        b.batch_qty AS fill_volume, b.batch_uom AS uom,
-                       b.batch_unit_divisor, b.is_default, b.status, b.bom_type,
+                       b.batch_unit_divisor, b.standard_batch_qty, b.is_default, b.status, b.bom_type,
                        b.created_at, b.customer_id,
                        i.item_code AS fg_code, i.item_description AS fg_name,
                        i.item_uom,

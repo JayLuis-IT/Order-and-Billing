@@ -2135,6 +2135,9 @@ class WarehouseController {
         $targetQty = isset($_GET['target_qty']) && $_GET['target_qty'] !== '' ? floatval($_GET['target_qty']) : null;
         // Switch BOM: 0/absent = default formulation for this FG/customer.
         $selectedBomId = isset($_GET['bom_id']) && $_GET['bom_id'] !== '' ? intval($_GET['bom_id']) : 0;
+        // Quantity mode: 'standard' (BOM's standard_batch_qty, default) or
+        // 'custom' (user-entered target).
+        $qtyMode = ($_GET['qty_mode'] ?? '') === 'custom' ? 'custom' : 'standard';
         $calculate = !empty($_GET['calculate']);
         $noFgsForCustomer = false;
 
@@ -2144,9 +2147,29 @@ class WarehouseController {
             $noFgsForCustomer = true;
         }
 
-        if ($calculate && $fgItemId && $targetQty !== null && $targetQty > 0) {
+        if ($calculate && $fgItemId) {
             $bom = $this->warehouseModel->getBomForFg($fgItemId, $selectedBomId ?: null, $customerId);
-            if ($bom) {
+            if ($bom && $qtyMode === 'standard') {
+                // Standard mode: the BOM's own standard batch qty is the target.
+                $stdQty = floatval($bom['standard_batch_qty'] ?? 0);
+                if ($stdQty > 0) {
+                    $targetQty = $stdQty;
+                } else {
+                    // Ask R&D to set the missing standard batch qty (deduped per BOM).
+                    \App\Helpers\NotificationHelper::bomStandardQtyNeeded(
+                        $bom['bom_code'] ?? ('BOM #' . ($bom['bom_id'] ?? '?')),
+                        trim(($bom['fg_code'] ?? '') . ' - ' . ($bom['fg_name'] ?? '')),
+                        (int) ($bom['bom_id'] ?? 0),
+                        $_SESSION['user_id'] ?? null
+                    );
+                    $_SESSION['error'] = 'This BOM has no Standard Batch Qty set. R&D has been asked to set it — use a Custom target quantity for now.';
+                    $qtyMode = 'custom';
+                }
+            }
+        }
+
+        if ($calculate && $fgItemId && $targetQty !== null && $targetQty > 0) {
+            if (!empty($bom)) {
                 // Keep the resolved formulation in the URL so Calculate / Save /
                 // Clear round-trip the same BOM (falls back to the default).
                 $selectedBomId = (int) $bom['bom_id'];
@@ -2230,6 +2253,7 @@ class WarehouseController {
             'selectedFg' => $fgItemId,
             'selectedBomId' => $selectedBomId ?: null,
             'targetQty' => $targetQty,
+            'qtyMode' => $qtyMode,
             'didCalculate' => $calculate,
             'noFgsForCustomer' => $noFgsForCustomer,
             // legacy/PO keys kept for header actions that still reference them

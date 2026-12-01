@@ -22,6 +22,7 @@
                     <th>Fill Volume</th>
                     <th>UoM</th>
                     <th>UOM Divisor</th>
+                    <th>Std Batch Qty</th>
                     <th>Created</th>
                     <th>Actions</th>
                 </tr>
@@ -41,6 +42,7 @@
                     <td><?= formatQty($b['fill_volume'] ?? $b['batch_qty'] ?? 1) ?></td>
                     <td><?= htmlspecialchars($b['uom'] ?? $b['batch_uom'] ?? 'PCS') ?></td>
                     <td><?= formatQty($b['batch_unit_divisor'] ?? 1000) ?></td>
+                    <td><?= !empty($b['standard_batch_qty']) ? formatQty($b['standard_batch_qty']) : '<span class="text-muted">-</span>' ?></td>
                     <td><?= date('Y-m-d', strtotime($b['created_at'])) ?></td>
                     <td>
                         <a href="?controller=rnd&action=bomEdit&id=<?= $b['id'] ?>" class="btn btn-sm btn-primary"><i class="bi bi-pencil"></i></a>
@@ -49,7 +51,7 @@
                 </tr>
                 <?php endforeach; ?>
                 <?php if (empty($boms)): ?>
-                <tr><td colspan="9" class="text-center text-muted py-4">No BOMs found</td></tr>
+                <tr><td colspan="10" class="text-center text-muted py-4">No BOMs found</td></tr>
                 <?php endif; ?>
             </tbody>
         </table>
@@ -146,6 +148,11 @@
                             <label class="form-label">UOM Divisor *</label>
                             <input type="number" step="any" min="0.0001" name="batch_unit_divisor" id="uomDivisorInput" class="form-control" value="1000" required>
                             <small class="text-muted">Unit scaling factor used in the MRP/LMR material requirement calculation formula: (Order Qty &times; Fill Volume) / UOM Divisor. For example, a divisor of 1000 converts mL fill volume into bulk batch Kg or L.</small>
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label">Standard Batch Qty *</label>
+                            <input type="number" step="any" min="0.0001" name="standard_batch_qty" id="standardBatchQtyInput" class="form-control" placeholder="e.g. 10000" required>
+                            <small class="text-muted">Default production quantity for this BOM. The warehouse MRP sheet can use this as the target instead of a custom qty.</small>
                         </div>
                         <div class="col-12" id="bomAlternativeNotice" style="display:none">
                             <div class="alert alert-info py-2 mb-0">
@@ -392,6 +399,8 @@ function resetBomFormToBlank() {
     setSelectValue(document.getElementById('uomSelect'), 'mL');
     var div = document.getElementById('uomDivisorInput');
     if (div) div.value = '1000';
+    var std = document.getElementById('standardBatchQtyInput');
+    if (std) std.value = '';
     rebuildComponentsTable([]);
     bomPrefill.applied = false;
 }
@@ -412,6 +421,8 @@ function applyExistingBomPrefill(fgItemId) {
             ensureOptionValue(document.getElementById('uomSelect'), h.uom, h.uom);
             var div = document.getElementById('uomDivisorInput');
             if (div) div.value = h.batch_unit_divisor;
+            var std = document.getElementById('standardBatchQtyInput');
+            if (std) std.value = h.standard_batch_qty && parseFloat(h.standard_batch_qty) > 0 ? parseFloat(h.standard_batch_qty) : '';
             // Non-conflicting next code: existing code + _ALT / _ALT2 …
             var code = document.getElementById('bomCodeInput');
             if (code) code.value = res.suggested_bom_code || '';

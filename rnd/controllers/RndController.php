@@ -124,6 +124,7 @@ class RndController {
                 $fillVolume = floatval($_POST['fill_volume'] ?? 0);
                 $uom = trim($_POST['uom'] ?? 'PCS');
                 $batchUnitDivisor = floatval($_POST['batch_unit_divisor'] ?? 1000);
+                $standardBatchQty = floatval($_POST['standard_batch_qty'] ?? 0);
                 $customerIdInput = trim($_POST['customer_id'] ?? '');
                 if (!$fgItemId) {
                     throw new \Exception("Finished good item is required.");
@@ -143,6 +144,9 @@ class RndController {
                 }
                 if ($batchUnitDivisor <= 0) {
                     $batchUnitDivisor = 1000;
+                }
+                if ($standardBatchQty <= 0) {
+                    throw new \Exception("Standard batch qty must be greater than 0.");
                 }
                 // Multi-BOM: several formulations per FG are allowed; only the
                 // BOM code itself must stay unique for that finished good.
@@ -183,12 +187,12 @@ class RndController {
                     throw new \Exception("Please add at least one component with a valid dosage.");
                 }
 
-                $bomId = $this->bomModel->create($fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, false, $customerId, 'active');
+                $bomId = $this->bomModel->create($fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, false, $customerId, 'active', $standardBatchQty);
                 $this->bomModel->replaceBomItems($bomId, $items);
 
                 AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd',
                     'Created BOM for item #' . $fgItemId . ' with ' . count($items) . ' components',
-                    null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'components' => count($items)],
+                    null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'standard_batch_qty' => $standardBatchQty, 'components' => count($items)],
                     'bom', $bomId);
 
                 $_SESSION['success'] = 'BOM created with ' . count($items) . ' components';
@@ -234,6 +238,7 @@ class RndController {
                 $fillVolume = floatval($_POST['fill_volume'] ?? 0);
                 $uom = trim($_POST['uom'] ?? 'PCS');
                 $batchUnitDivisor = floatval($_POST['batch_unit_divisor'] ?? 1000);
+                $standardBatchQty = floatval($_POST['standard_batch_qty'] ?? 0);
                 $customerIdInput = trim($_POST['customer_id'] ?? '');
                 if (!$fgItemId) {
                     throw new \Exception("Finished good item is required.");
@@ -254,8 +259,11 @@ class RndController {
                 if ($batchUnitDivisor <= 0) {
                     $batchUnitDivisor = 1000;
                 }
-                $this->bomModel->update($id, $fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, true, $customerId, 'active');
-                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', 'Updated BOM #' . $id, null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor], 'bom', $id);
+                if ($standardBatchQty <= 0) {
+                    throw new \Exception("Standard batch qty must be greater than 0.");
+                }
+                $this->bomModel->update($id, $fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, true, $customerId, 'active', $standardBatchQty);
+                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', 'Updated BOM #' . $id, null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'standard_batch_qty' => $standardBatchQty], 'bom', $id);
                 $_SESSION['success'] = 'BOM updated';
             } catch (\Exception $e) {
                 $_SESSION['error'] = $e->getMessage();
