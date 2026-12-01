@@ -344,24 +344,24 @@
     ?>
     <div class="print-item-lot" style="top: <?= $currentTop ?>in;"><?= htmlspecialchars($item['lot_number'] ?? '') ?></div>
     <div class="print-item-cases-pcs" style="top: <?= $currentTop ?>in;"><?= $casesPcs ?></div>
-    <div class="print-item-price" style="top: <?= $currentTop ?>in;"><?= number_format($item['price'], 2) ?></div>
-    <div class="print-item-amount" style="top: <?= $currentTop ?>in;"><?= number_format($item['amount'], 2) ?></div>
+    <div class="print-item-price" style="top: <?= $currentTop ?>in;"><?= formatNum($item['price']) ?></div>
+    <div class="print-item-amount" style="top: <?= $currentTop ?>in;"><?= formatNum($item['amount']) ?></div>
     <?php $currentTop += 0.25; endforeach; ?>
 
     <!-- LEFT COLUMNS: VAT Breakdown -->
-    <div class="print-vatable-sales"><?= $vatable_sales > 0 ? number_format($vatable_sales, 2) : '-' ?></div>
-    <div class="print-vat"><?= $vat_amount > 0 ? number_format($vat_amount, 2) : '-' ?></div>
-    <div class="print-zero-rated-sales"><?= $zero_rated_sales > 0 ? number_format($zero_rated_sales, 2) : '-' ?></div>
-    <div class="print-vat-exempt-sales"><?= $vat_exempt_sales > 0 ? number_format($vat_exempt_sales, 2) : '-' ?></div>
+    <div class="print-vatable-sales"><?= $vatable_sales > 0 ? formatNum($vatable_sales) : '-' ?></div>
+    <div class="print-vat"><?= $vat_amount > 0 ? formatNum($vat_amount) : '-' ?></div>
+    <div class="print-zero-rated-sales"><?= $zero_rated_sales > 0 ? formatNum($zero_rated_sales) : '-' ?></div>
+    <div class="print-vat-exempt-sales"><?= $vat_exempt_sales > 0 ? formatNum($vat_exempt_sales) : '-' ?></div>
 
     <!-- RIGHT COLUMNS: Total Sales Breakdown -->
-    <div class="print-total-sales"><?= number_format($grand_total, 2) ?></div>
-    <div class="print-less-vat"><?= $vatType === 'vat' ? number_format($vat, 2) : '-' ?></div>
-    <div class="print-net-of-vat"><?= $subtotal > 0 ? number_format($subtotal, 2) : '-' ?></div>
+    <div class="print-total-sales"><?= formatNum($grand_total) ?></div>
+    <div class="print-less-vat"><?= $vatType === 'vat' ? formatNum($vat) : '-' ?></div>
+    <div class="print-net-of-vat"><?= $subtotal > 0 ? formatNum($subtotal) : '-' ?></div>
     <div class="print-less-discount">-</div>
-    <div class="print-add-vat"><?= $vatType === 'vat' && $vat > 0 ? number_format($vat, 2) : '-' ?></div>
+    <div class="print-add-vat"><?= $vatType === 'vat' && $vat > 0 ? formatNum($vat) : '-' ?></div>
     <div class="print-less-withholding-tax">-</div>
-    <div class="print-total-amount-due"><?= number_format($grand_total, 2) ?></div>
+    <div class="print-total-amount-due"><?= formatNum($grand_total) ?></div>
 
 </div>
 

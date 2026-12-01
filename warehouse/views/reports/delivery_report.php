@@ -370,7 +370,7 @@ var drExportLabels = { si_number: 'SI Number', customer: 'Customer', dr_date: 'D
             </div>
             <div class="modal-body">
                 <div class="d-flex justify-content-between align-items-center mb-2">
-                    <small class="text-muted">Preview (first 100 rows)</small>
+                    <small class="text-muted">Preview (all rows)</small>
                     <small class="text-muted" id="drExportPreviewCount"></small>
                 </div>
                 <div class="table-responsive border rounded" style="max-height: 450px; overflow: auto;">
@@ -408,7 +408,7 @@ document.addEventListener('DOMContentLoaded', function() {
         head.innerHTML = r1 + '</tr>' + r2 + '</tr>';
         var exportRows = window.exportRowsData || [];
         document.getElementById('drExportPreviewCount').textContent = exportRows.length + ' rows';
-        var shown = exportRows.slice(0, 100);
+        var shown = exportRows;
         function esc(v) { var d = document.createElement('div'); d.textContent = v; return d.innerHTML; }
         document.getElementById('drExportPreviewBody').innerHTML = shown.map(function(r) {
             return '<tr>' + drExportCols.map(function(c) {
@@ -433,6 +433,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 });
 </script>
+
 
 
 

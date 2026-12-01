@@ -130,6 +130,11 @@
 </a>
 </li>
 <li class="nav-item">
+<a class="nav-link <?= in_array($currentAction, ['bomCalculator']) ? 'active' : '' ?>" href="?controller=rnd&action=bomCalculator">
+<i class="bi bi-calculator me-2"></i>BOM Calculator
+</a>
+</li>
+<li class="nav-item">
 <a class="nav-link <?= (($_GET['controller'] ?? '') === 'pr') ? 'active' : '' ?>" href="?controller=pr">
 <i class="bi bi-file-earmark-text me-2"></i>Purchase Request
 </a>

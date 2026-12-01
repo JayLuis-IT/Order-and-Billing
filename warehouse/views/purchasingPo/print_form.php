@@ -112,7 +112,7 @@ foreach ($lines as $l) {
     </div>
 
     <div class="zone z-dreq"><?= htmlspecialchars($dateRequired) ?></div>
-    <div class="zone z-total"><?= number_format($total, 2) ?></div>
+    <div class="zone z-total"><?= formatNum($total) ?></div>
     <div class="zone z-notes"><?= htmlspecialchars($notes) ?></div>
     <div class="zone z-prepared"><?= htmlspecialchars($prepared) ?></div>
 </div>

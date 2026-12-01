@@ -64,7 +64,7 @@ if (function_exists('opcache_reset')) { opcache_reset(); }
                                             <small class="text-muted ms-1">(<?= $item['uom_conversion'] ?> <?= $item['item_uom'] ?> = 1 CS)</small>
                                         <?php endif; ?>
                                     </div>
-                                    <small class="text-muted">Price: <?= number_format($item['unit_price'], 2) ?></small>
+                                    <small class="text-muted">Price: <?= formatNum($item['unit_price']) ?></small>
                                 </div>
                             </div>
                             <div class="card-body p-0">

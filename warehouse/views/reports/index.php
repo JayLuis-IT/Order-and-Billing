@@ -790,7 +790,7 @@ document.addEventListener('DOMContentLoaded', function() {
             </div>
             <div class="modal-body">
                 <div class="d-flex justify-content-between align-items-center mb-2">
-                    <small class="text-muted">Preview (first 100 rows)</small>
+                    <small class="text-muted">Preview (all rows)</small>
                     <small class="text-muted" id="exportPreviewCount"></small>
                 </div>
                 <div class="table-responsive border rounded" style="max-height: 450px; overflow: auto;">
@@ -879,7 +879,7 @@ document.addEventListener('DOMContentLoaded', function() {
             return String(a.customer).localeCompare(String(b.customer));
         });
         document.getElementById('exportPreviewCount').textContent = data.length + ' rows';
-        var shown = data.slice(0, 100);
+        var shown = data;
         function esc(v) { var d = document.createElement('div'); d.textContent = v; return d.innerHTML; }
         body.innerHTML = shown.map(function(item) {
             var vals = cellValues(item);
@@ -903,4 +903,5 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 });
 </script>
+
 

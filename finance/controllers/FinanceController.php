@@ -396,9 +396,9 @@ class FinanceController {
                 $item['customer_name'] ?? '-',
                 $item['item_code'] ?? '-',
                 $item['net_size'] ?? '-',
-                number_format($item['price_per_piece'] ?? 0, 2),
-                number_format($item['price_per_pack'], 2),
-                number_format($item['price_per_case'], 2),
+                formatNum($item['price_per_piece'] ?? 0),
+                formatNum($item['price_per_pack']),
+                formatNum($item['price_per_case']),
                 $item['vat_type'] === 'vat' ? 'VAT' : 'Non-VAT'
             ];
         }

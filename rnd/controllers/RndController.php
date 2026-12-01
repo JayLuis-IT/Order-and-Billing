@@ -376,6 +376,79 @@ class RndController {
         exit;
     }
 
+    // ─── BOM Calculator (standalone, nothing is saved) ───────────────────────
+
+    public function bomCalculator() {
+        $data['page_title'] = 'BOM Calculator';
+
+        $allBoms = $this->bomModel->getAll();
+        $data['boms'] = array_values(array_filter($allBoms, function ($b) {
+            return ($b['status'] ?? 'active') === 'active';
+        }));
+
+        $bomId = isset($_GET['bom_id']) && $_GET['bom_id'] !== '' ? intval($_GET['bom_id']) : null;
+        $targetQty = isset($_GET['target_qty']) && $_GET['target_qty'] !== '' ? floatval($_GET['target_qty']) : null;
+        $calculate = !empty($_GET['calculate']);
+
+        $data['selectedBomId'] = $bomId;
+        $data['targetQty'] = $targetQty;
+        $data['didCalculate'] = $calculate;
+        $data['calcHeader'] = null;
+        $data['calcRows'] = [];
+
+        if ($calculate && $bomId && $targetQty !== null && $targetQty > 0) {
+            $bom = $this->bomModel->getById($bomId);
+            if ($bom) {
+                $fillVolume = floatval($bom['fill_volume'] ?? 1) ?: 1;
+                $uom = $bom['uom'] ?? 'PCS';
+                $divisor = floatval($bom['batch_unit_divisor'] ?? 1000) ?: 1000;
+                $isLegacy = !empty($bom['is_legacy_formula']);
+
+                $components = $this->bomModel->getItemsByBomId($bomId);
+                $rows = [];
+                foreach ($components as $comp) {
+                    $dosage = floatval($comp['dosage_rate'] ?? 0);
+                    $wastage = floatval($comp['wastage_allowance_pct'] ?? 0);
+                    $type = strtoupper($comp['item_type'] ?? '');
+
+                    if ($isLegacy) {
+                        $base = $dosage * ($targetQty / $fillVolume);
+                    } elseif ($type === 'RM') {
+                        $base = (($targetQty * $fillVolume) / $divisor) * ($dosage / 100);
+                    } else {
+                        $base = $targetQty * $dosage;
+                    }
+                    $required = $base * (1 + $wastage / 100);
+
+                    $rows[] = [
+                        'item_code' => $comp['rm_code'],
+                        'item_description' => $comp['rm_name'],
+                        'item_type' => $comp['item_type'] ?? '-',
+                        'uom' => $comp['uom'] ?? $comp['rm_uom'],
+                        'dosage_rate' => $dosage,
+                        'wastage_allowance_pct' => $wastage,
+                        'required_qty' => $required,
+                    ];
+                }
+
+                $data['calcHeader'] = [
+                    'bom_id' => (int) $bom['id'],
+                    'bom_code' => $bom['bom_code'],
+                    'fg_code' => $bom['fg_code'],
+                    'fg_name' => $bom['fg_name'],
+                    'fill_volume' => $fillVolume,
+                    'uom' => $uom,
+                    'batch_unit_divisor' => $divisor,
+                    'is_legacy_formula' => $isLegacy,
+                    'target_qty' => $targetQty,
+                ];
+                $data['calcRows'] = $rows;
+            }
+        }
+
+        $this->render('boms/calculator', $data);
+    }
+
     public function whereUsed() {
         header('Content-Type: application/json');
         $itemId = $_GET['item_id'] ?? null;
@@ -926,7 +999,7 @@ class RndController {
         $this->itemImportModel->syncItemAmount($itemId);
 
         AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd',
-            "Price added for {$item['item_code']}: â‚±" . number_format($price, 2) . " @ {$date}",
+            "Price added for {$item['item_code']}: â‚±" . formatNum($price) . " @ {$date}",
             null,
             ['supplier_id' => $supplierId, 'price' => $price, 'effective_date' => $date, 'remarks' => $remarks],
             'item_price', $priceId);

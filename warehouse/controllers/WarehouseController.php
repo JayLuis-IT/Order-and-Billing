@@ -4416,7 +4416,7 @@ class WarehouseController {
         $this->itemImportModel->syncItemAmount($itemId);
 
         AuditModel::log($_SESSION['user_id'], 'CREATE', 'admin',
-            "Price added for {$item['item_code']}: ₱" . number_format($price, 2) . " @ {$date}",
+            "Price added for {$item['item_code']}: ₱" . formatNum($price) . " @ {$date}",
             null,
             ['supplier_id' => $supplierId, 'price' => $price, 'effective_date' => $date, 'remarks' => $remarks],
             'item_price', $priceId);

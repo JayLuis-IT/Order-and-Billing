@@ -180,7 +180,7 @@
                             <strong><?= htmlspecialchars($r['file_name']) ?></strong>
                             <br>
                             <small class="text-muted">
-                                <?= number_format($r['file_size'] / 1024, 1) ?> KB &middot; 
+                                <?= formatNum($r['file_size'] / 1024) ?> KB &middot; 
                                 <?= date('M d, Y', strtotime($r['date_created'])) ?>
                                 <?php if (!empty($r['uploaded_by_name'])): ?>
                                     &middot; by <?= htmlspecialchars($r['uploaded_by_name']) ?>
@@ -211,7 +211,7 @@
                             <strong><?= htmlspecialchars($r['file_name']) ?></strong>
                             <br>
                             <small class="text-muted">
-                                <?= number_format($r['file_size'] / 1024, 1) ?> KB &middot; 
+                                <?= formatNum($r['file_size'] / 1024) ?> KB &middot; 
                                 <?= date('M d, Y', strtotime($r['date_created'])) ?>
                             </small>
                         </div>
