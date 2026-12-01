@@ -9,7 +9,7 @@
     <link href="public/css/sweetalert2.min.css" rel="stylesheet">
     <script src="public/js/sweetalert2.min.js"></script>
     <script src="public/js/dialogs.js"></script>
-    <link href="public/css/style.css" rel="stylesheet">
+    <link href="public/css/style.css?v=<?= filemtime(BASE_PATH . 'public/css/style.css') ?>" rel="stylesheet">
     <style>
         :root {
             --sidebar-bg: #1a2332;
@@ -97,11 +97,22 @@
                 <ul class="nav flex-column sidebar-menu">
                     <?php foreach ($sideMenu as $menuItem): ?>
                         <?php
+                        // Detect by href (rename-proof): the queue vs the list.
                         $isLmrItem = ($menuItem['label'] ?? '') === 'LMR Entry';
-                        $isActive = $isLmrItem
-                            ? (($_GET['controller'] ?? '') === 'lmr' && ($_GET['action'] ?? 'index') !== 'logout')
-                            : (isset($_GET['controller']) && $_GET['controller'] === 'warehouse'
+                        $isPrItem = ($menuItem['href'] ?? '') === '?controller=pr&action=procurement';
+                        $isPrReqItem = ($menuItem['href'] ?? '') === '?controller=pr';
+                        $controller = $_GET['controller'] ?? '';
+                        $prAction = $_GET['action'] ?? '';
+                        if ($isLmrItem) {
+                            $isActive = ($controller === 'lmr' && ($_GET['action'] ?? 'index') !== 'logout');
+                        } elseif ($isPrItem) {
+                            $isActive = ($controller === 'pr' && $prAction === 'procurement');
+                        } elseif ($isPrReqItem) {
+                            $isActive = ($controller === 'pr' && $prAction !== 'procurement');
+                        } else {
+                            $isActive = ($controller === 'warehouse'
                                 && in_array($currentAction, $menuItem['activeActions'] ?? [], true));
+                        }
                         ?>
                         <?php if (!empty($menuItem['collapse'])): ?>
                         <li class="nav-item">

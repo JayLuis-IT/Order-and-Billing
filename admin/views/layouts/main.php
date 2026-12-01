@@ -9,7 +9,7 @@
     <link href="public/css/sweetalert2.min.css" rel="stylesheet">
     <script src="public/js/sweetalert2.min.js"></script>
     <script src="public/js/dialogs.js"></script>
-    <link href="public/css/style.css" rel="stylesheet">
+    <link href="public/css/style.css?v=<?= filemtime(BASE_PATH . 'public/css/style.css') ?>" rel="stylesheet">
     <style>
         :root {
             --sidebar-bg: #1a2332;
@@ -161,6 +161,11 @@
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link <?= (($_GET['controller'] ?? '') === 'pr') ? 'active' : '' ?>" href="?controller=pr">
+                            <i class="bi bi-file-earmark-text me-2"></i>Purchase Request
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link <?= in_array($currentAction, ['approvals', 'approvePoDraft', 'rejectPoDraft', 'approveOverageRequest', 'rejectOverageRequest', 'approveMrpRunDraft', 'rejectMrpRunDraft']) ? 'active' : '' ?>" href="?controller=admin&action=approvals">
                             <i class="bi bi-shield-check me-2"></i>Approvals
                             <?php if (!empty($approvalsCount)): ?>
@@ -184,6 +189,11 @@
 <li class="nav-item">
 <a class="nav-link <?= in_array($currentAction, ['customers', 'customerCreate', 'customerEdit', 'customerDelete', 'customerUpdate', 'customerToggleStatus']) ? 'active' : '' ?>" href="?controller=admin&action=customers">
 <i class="bi bi-people me-2"></i>Customers
+</a>
+</li>
+<li class="nav-item">
+<a class="nav-link <?= in_array($currentAction, ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus']) ? 'active' : '' ?>" href="?controller=admin&action=suppliers">
+<i class="bi bi-truck me-2"></i>Suppliers
 </a>
 </li>
 <li class="nav-item">

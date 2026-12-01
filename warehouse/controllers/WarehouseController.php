@@ -5,6 +5,7 @@ use App\Models\WarehouseModel;
 use App\Models\BackloadModel;
 use App\Models\CatalogModel;
 use App\Models\ItemImportModel;
+use App\Models\SupplierModel;
 use App\Models\AuditModel;
 use App\Helpers\Pagination;
 use App\Helpers\NotificationHelper;
@@ -17,6 +18,7 @@ class WarehouseController {
     private $backloadModel;
     private $catalogModel;
     private $itemImportModel;
+    private $supplierModel;
 
     public function __construct() {
         if (!isset($_SESSION['user_id'])) {
@@ -35,12 +37,12 @@ class WarehouseController {
             'getLotsByPOItem', 'getPOItemsForAssignment', 'getActivePOsForAssignment', 'getLotsForTransfer',
             'viewBackloads', 'getPOsContainingItem', 'getAvailableItemsForDelivery', 'searchItems',
             'mrpRunDetail', 'purchasingPo', 'receivingPo', 'lmrEntry', 'getCustomerPOs', 'getItemBomInfo', 'getItemBalances',
-            'getPoFullDetails', 'getSuppliers', 'getItemBoms', 'getBomComponents', 'printPurchasingPo'];
+            'getPoFullDetails', 'getSuppliers', 'getItemBoms', 'getBomComponents', 'printPurchasingPo', 'printPoForm'];
         // Item Master List is viewable read-only by rnd/admin; only warehouse
         // roles can open it too (role gate below strips edit for all of them).
         $itemListReadOnly = $action === 'items' && in_array($dept, ['warehouse', 'rnd', 'admin']);
         // Item master editing (create/import/adjust SOH) is System Admin only.
-        $itemManageAllowed = in_array($action, ['storeItem', 'adjustItemSoh', 'itemImportForm', 'itemImportPreview', 'itemImportConfirm'])
+        $itemManageAllowed = in_array($action, ['storeItem', 'adjustItemSoh', 'itemImportForm', 'itemImportPreview', 'itemImportConfirm', 'itemUpdate', 'itemPriceAdd', 'itemPriceDelete', 'getItemSuppliersPrices', 'itemSupplierRemove'])
             && $dept === 'admin';
         // Edit modal (metadata-only corrections) is shared with QC for inspected records
         $poEditAllowed = $action === 'updatePurchasingPo' && in_array($dept, ['warehouse', 'qc']);
@@ -79,6 +81,7 @@ class WarehouseController {
         $this->backloadModel = new BackloadModel();
         $this->catalogModel = new CatalogModel();
         $this->itemImportModel = new ItemImportModel();
+        $this->supplierModel = new SupplierModel();
     }
 
     private function redirectToRoleHome(string $action): void {
@@ -2729,17 +2732,17 @@ class WarehouseController {
             'status' => $_GET['status'] ?? '',
             'search' => $_GET['search'] ?? '',
         ];
-        $orders = $this->warehouseModel->getPurchasingPoFiltered($filters);
+        $orders = $this->warehouseModel->getPurchasingPoFiltered($filters, true);
         // Full line sets for every MRP source present in the filtered list —
         // the Source group's View/Process modals show the WHOLE run, even
         // when a status tab hides some of its lines.
         $runIds = array_values(array_unique(array_filter(array_map(function ($o) {
             return (int) ($o['mrp_run_id'] ?? 0);
         }, $orders))));
-        $data['page_title'] = 'Purchasing PO';
+        $data['page_title'] = 'MRP Request';
         $data['orders'] = $orders;
         $data['filters'] = $filters;
-        $data['tabCounts'] = $this->warehouseModel->getPurchasingTabCounts();
+        $data['tabCounts'] = $this->warehouseModel->getPurchasingTabCounts(true);
         $data['suppliers'] = $this->warehouseModel->getSuppliers();
         $data['mrpRunLines'] = $this->warehouseModel->getSupplierOrdersByRuns($runIds);
         $data['readOnly'] = (($_SESSION['department'] ?? '') !== 'warehouse');
@@ -2975,6 +2978,173 @@ class WarehouseController {
         exit;
     }
 
+    // ─── Supplier Management (shared view lives in the admin module) ─────────
+
+    /** Redirect target that keeps the supplier list's search/page. */
+    private function suppliersBackUrl(string $base): string {
+        $qs = [];
+        foreach (['search', 'page'] as $key) {
+            $val = trim($_GET[$key] ?? '');
+            if ($val !== '' && $val !== '0') {
+                $qs[$key] = $val;
+            }
+        }
+        return $qs ? $base . '&' . http_build_query($qs) : $base;
+    }
+
+    public function suppliers() {
+        $search = $_GET['search'] ?? '';
+        $filters = [];
+        if ($search) $filters['search'] = $search;
+
+        $hasFilters = ($search !== '');
+        if ($hasFilters) {
+            $data['suppliers'] = $this->supplierModel->getAllFiltered($filters);
+            $data['page'] = 1;
+            $data['totalPages'] = 1;
+            $data['total'] = count($data['suppliers']);
+        } else {
+            $all = $this->supplierModel->getAll(false);
+            $pagination = Pagination::paginate($all, 15);
+            $data['suppliers'] = $pagination['items'];
+            $data['page'] = $pagination['page'];
+            $data['totalPages'] = $pagination['totalPages'];
+            $data['total'] = $pagination['total'];
+        }
+        $data['search'] = $search;
+        // Bank rows ride along so the edit button's JSON payload is complete.
+        $banksMap = $this->supplierModel->getBanksMap(array_column($data['suppliers'], 'supplier_id'));
+        foreach ($data['suppliers'] as $i => $s) {
+            $data['suppliers'][$i]['banks'] = $banksMap[(int) $s['supplier_id']] ?? [];
+        }
+        $data['supController'] = 'warehouse';
+        $data['page_title'] = 'Supplier Management';
+        $this->render('suppliers/index', $data);
+    }
+
+    public function supplierCreate() {
+        $back = $this->suppliersBackUrl('?controller=warehouse&action=suppliers');
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: ' . $back);
+            exit;
+        }
+
+        [$data, $banks, $err] = SupplierModel::inputFromPost($_POST);
+        if ($err !== null) {
+            $_SESSION['error'] = $err;
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['supplier_code'] === '' || $data['supplier_name'] === '') {
+            $_SESSION['error'] = 'Supplier code and name are required.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['email'] && !filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
+            $_SESSION['error'] = 'Invalid email address.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($this->supplierModel->getByCode($data['supplier_code'])) {
+            $_SESSION['error'] = 'Supplier code already exists.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        try {
+            $id = $this->supplierModel->create($data, $banks);
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', 'Created supplier: ' . $data['supplier_name'], null, [
+                'supplier_code' => $data['supplier_code'],
+                'supplier_name' => $data['supplier_name'],
+                'banks' => count($banks),
+            ], 'supplier', (int) $id);
+            $_SESSION['success'] = 'Supplier created successfully';
+        } catch (\PDOException $e) {
+            $_SESSION['error'] = 'Supplier code already exists.';
+        }
+
+        header('Location: ' . $back);
+        exit;
+    }
+
+    public function supplierUpdate() {
+        $back = $this->suppliersBackUrl('?controller=warehouse&action=suppliers');
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: ' . $back);
+            exit;
+        }
+
+        $id = (int) ($_POST['supplier_id'] ?? 0);
+        $existing = $id > 0 ? $this->supplierModel->getById($id) : null;
+        if (!$existing) {
+            $_SESSION['error'] = 'Supplier not found.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        [$data, $banks, $err] = SupplierModel::inputFromPost($_POST);
+        if ($err !== null) {
+            $_SESSION['error'] = $err;
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['supplier_code'] === '' || $data['supplier_name'] === '') {
+            $_SESSION['error'] = 'Supplier code and name are required.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['email'] && !filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
+            $_SESSION['error'] = 'Invalid email address.';
+            header('Location: ' . $back);
+            exit;
+        }
+        $byCode = $this->supplierModel->getByCode($data['supplier_code']);
+        if ($byCode && (int) $byCode['supplier_id'] !== $id) {
+            $_SESSION['error'] = 'Supplier code already exists.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        try {
+            $this->supplierModel->update($id, $data, $banks);
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'warehouse', 'Updated supplier: ' . $existing['supplier_name'], $existing, [
+                'supplier_code' => $data['supplier_code'],
+                'supplier_name' => $data['supplier_name'],
+                'banks' => count($banks),
+            ], 'supplier', $id);
+            $_SESSION['success'] = 'Supplier updated successfully';
+        } catch (\PDOException $e) {
+            $_SESSION['error'] = 'Supplier code already exists.';
+        }
+
+        header('Location: ' . $back);
+        exit;
+    }
+
+    public function supplierToggleStatus() {
+        $back = $this->suppliersBackUrl('?controller=warehouse&action=suppliers');
+        $id = (int) ($_GET['id'] ?? 0);
+        $supplier = $id > 0 ? $this->supplierModel->getById($id) : null;
+        if (!$supplier) {
+            $_SESSION['error'] = 'Supplier not found.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        try {
+            $this->supplierModel->toggleStatus($id);
+            $newStatus = $supplier['status'] ? 'Inactive' : 'Active';
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'warehouse', 'Toggled supplier ' . $supplier['supplier_code'] . ' status to ' . $newStatus, $supplier, null, 'supplier', $id);
+            $_SESSION['success'] = 'Supplier ' . $supplier['supplier_code'] . ' is now ' . $newStatus . '.';
+        } catch (\Exception $e) {
+            error_log('whse supplierToggleStatus error: ' . $e->getMessage());
+            $_SESSION['error'] = 'Failed to update supplier status.';
+        }
+
+        header('Location: ' . $back);
+        exit;
+    }
+
     // JSON item search (code + description) for the Purchasing PO cart lines.
     // Non-empty q: LIKE search (code or description), 20 hits. Empty q: browse
     // mode — first 50 codes so the dropdown can list items on field focus.
@@ -2997,6 +3167,7 @@ class WarehouseController {
             header('Location: ?controller=warehouse&action=purchasingPo');
             exit;
         }
+        $printUrl = null;
         try {
             // Cart save: lines arrive as a JSON array (supplier + item per
             // line, so one PO may span several suppliers). Falls back to the
@@ -3037,6 +3208,7 @@ class WarehouseController {
                 'expected_date' => $_POST['expected_date'] ?: null,
                 'remarks' => trim($_POST['remarks'] ?? '') ?: null,
                 'po_ref' => trim($_POST['po_ref'] ?? '') ?: null,
+                'source_ref' => trim($_POST['source_ref'] ?? '') ?: null,
                 'created_by' => $_SESSION['user_id'],
             ], $clean);
 
@@ -3047,10 +3219,15 @@ class WarehouseController {
             AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
                 null, ['status' => 'pending_whse_approval', 'po_group_id' => $result['po_group_id']],
                 'supplier_orders', null);
+            // "Create and Print": jump straight to the data-only print overlay
+            // (po_group_id doubles as the first line's supplier_order_id).
+            if (!empty($_POST['open_print']) && !empty($result['po_group_id'])) {
+                $printUrl = '?controller=warehouse&action=printPoForm&id=' . (int) $result['po_group_id'];
+            }
         } catch (\Exception $e) {
             $_SESSION['error'] = $e->getMessage();
         }
-        header('Location: ?controller=warehouse&action=purchasingPo');
+        header('Location: ' . ($printUrl ?: '?controller=warehouse&action=purchasingPo'));
         exit;
     }
 
@@ -3137,6 +3314,36 @@ class WarehouseController {
         $first = $lines[0];
         $pageTitle = 'Purchasing Order' . ($first['po_ref'] ? ' — ' . $first['po_ref'] : ' — Group #' . ($first['po_group_id'] ?: $first['supplier_order_id']));
         include __DIR__ . "/../views/purchasingPo/print.php";
+        exit;
+    }
+
+    /** Data-only Purchase Order overlay for the pre-printed Cianan PO form
+     *  (Image-2 hard copy): prints just the fetched data — no template
+     *  chrome (logo/borders/instructions are already on the paper). */
+    public function printPoForm() {
+        $id = intval($_GET['id'] ?? 0);
+        $lines = $id > 0 ? $this->warehouseModel->getPoGroupForPrint($id) : [];
+        if (!$lines) {
+            $_SESSION['error'] = 'Purchasing PO not found.';
+            header('Location: ?controller=warehouse&action=purchasingPo');
+            exit;
+        }
+        $first = $lines[0];
+        // Supplier master details (TIN / address / payment terms) by name.
+        $supplierDetail = null;
+        if (!empty($first['supplier_name'])) {
+            $stmt = \App\Core\BaseModel::getConnection()->prepare(
+                "SELECT tax_id_number, address, credit_term FROM suppliers
+                 WHERE supplier_name = :name AND `remove` = 0
+                 ORDER BY supplier_id ASC LIMIT 1"
+            );
+            $stmt->execute(['name' => $first['supplier_name']]);
+            $supplierDetail = $stmt->fetch() ?: null;
+        }
+        $groupId = (int) ($first['po_group_id'] ?: $first['supplier_order_id']);
+        $poNumber = $first['po_ref'] ?: ('PO-' . $groupId);
+        $pageTitle = 'Purchase Order — ' . $poNumber;
+        include __DIR__ . "/../views/purchasingPo/print_form.php";
         exit;
     }
 
@@ -3911,6 +4118,12 @@ class WarehouseController {
     // ─── Item Master List & ERIC Import ──────────────────────────────────────
 
     public function items() {
+        // R&D users own a copy of this page inside their own module — keep
+        // them in the R&D layout instead of the warehouse sidebar.
+        if (($_SESSION['department'] ?? '') === 'rnd') {
+            header('Location: ?controller=rnd&action=items');
+            exit;
+        }
         $search = trim($_GET['search'] ?? '');
         $typeFilter = trim($_GET['item_type'] ?? '');
         $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
@@ -3933,6 +4146,11 @@ class WarehouseController {
         $data['search'] = $search;
         $data['typeFilter'] = $typeFilter;
         $data['canEdit'] = (($_SESSION['department'] ?? '') === 'admin');
+        // Metadata edit button — System Admin here; RND gets it via rnd&action=items.
+        $data['canEditItem'] = (($_SESSION['department'] ?? '') === 'admin');
+        // Supplier dropdown for the edit modal (all non-deleted; inactive
+        // labeled in the view so an existing link is never silently dropped).
+        $data['suppliers'] = $this->supplierModel->getAll(false);
         $data['page_title'] = 'Item Master List';
         $this->render('items/index', $data);
     }
@@ -3995,6 +4213,272 @@ class WarehouseController {
 
         $_SESSION['success'] = 'Item created successfully!';
         header('Location: ?controller=warehouse&action=items');
+        exit;
+    }
+
+    public function itemUpdate() {
+        $back = '?controller=warehouse&action=items';
+        $qs = [];
+        foreach (['back_search' => 'search', 'back_type' => 'item_type', 'back_page' => 'page'] as $get => $out) {
+            $val = trim($_GET[$get] ?? '');
+            if ($val !== '' && $val !== '0') {
+                $qs[$out] = $val;
+            }
+        }
+        if ($qs) $back .= '&' . http_build_query($qs);
+
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: ' . $back);
+            exit;
+        }
+        if (($_SESSION['department'] ?? '') !== 'admin') {
+            $_SESSION['error'] = 'Only System Admins can edit items.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        $itemId = (int)($_POST['item_id'] ?? 0);
+        $description = trim($_POST['item_description'] ?? '');
+        $type = strtoupper(trim($_POST['item_type'] ?? ''));
+        $uom = trim($_POST['item_uom'] ?? '');
+
+        $item = $itemId > 0 ? $this->itemImportModel->getItemById($itemId) : null;
+        if (!$item) {
+            $_SESSION['error'] = 'Item not found.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($description === '' || $uom === '') {
+            $_SESSION['error'] = 'Description and UOM are required.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if (!in_array($type, ['RM', 'PM', 'FG', 'SFG', 'SUPPLIES'], true)) {
+            $_SESSION['error'] = 'Invalid item type.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        $supplierRaw = trim($_POST['supplier_id'] ?? '');
+        $supplierId = $supplierRaw === '' ? null : (int)$supplierRaw;
+        // Passthrough of the stored primary supplier is accepted even if that
+        // supplier was soft-deleted after it was linked (the hidden input in
+        // the edit modal just carries the existing value back).
+        if ($supplierId !== null && $supplierId !== (int)($item['supplier_id'] ?? 0) && !$this->supplierModel->getById($supplierId)) {
+            $_SESSION['error'] = 'Supplier not found.';
+            header('Location: ' . $back);
+            exit;
+        }
+
+        $priceRaw = trim($_POST['item_amount'] ?? '');
+        if ($priceRaw === '') {
+            // Field removed from the edit modal — the current price is owned by
+            // the supplier price history, so keep the stored value untouched.
+            $price = (float)($item['item_amount'] ?? 0);
+        } elseif (!is_numeric($priceRaw) || (float)$priceRaw < 0) {
+            $_SESSION['error'] = 'Price must be a number greater than or equal to 0.';
+            header('Location: ' . $back);
+            exit;
+        } else {
+            $price = round((float)$priceRaw, 2);
+        }
+
+        $this->itemImportModel->updateItem($itemId, [
+            'item_description' => $description,
+            'item_type' => $type,
+            'item_uom' => $uom,
+            'supplier_id' => $supplierId,
+            'item_amount' => $price
+        ]);
+        // Price follows the newly saved default supplier's latest entry.
+        $this->itemImportModel->syncItemAmount($itemId);
+
+        AuditModel::log(
+            $_SESSION['user_id'],
+            'UPDATE',
+            'warehouse',
+            "Item updated: {$item['item_code']}",
+            ['item_description' => $item['item_description'], 'item_type' => $item['item_type'], 'item_uom' => $item['item_uom'],
+             'supplier_id' => $item['supplier_id'] ?? null, 'item_amount' => $item['item_amount'] ?? 0],
+            ['item_description' => $description, 'item_type' => $type, 'item_uom' => $uom,
+             'supplier_id' => $supplierId, 'item_amount' => $price],
+            'item',
+            $itemId
+        );
+
+        $_SESSION['success'] = "Item {$item['item_code']} updated successfully.";
+        header('Location: ' . $back);
+        exit;
+    }
+
+    // ─── Item price history (multi-supplier, dated) — AJAX for the edit modal ─
+
+    /** JSON payload behind the edit modal's Suppliers & Prices panes:
+     *  item basics, active supplier options for the add form, and suppliers
+     *  (with stats + dated price rows) that have at least one price. */
+    public function getItemSuppliersPrices() {
+        header('Content-Type: application/json');
+        $id = (int)($_GET['item_id'] ?? 0);
+        $item = $id > 0 ? $this->itemImportModel->getItemById($id) : null;
+        if (!$item) {
+            echo json_encode(['success' => false, 'error' => 'Item not found.']);
+            exit;
+        }
+
+        $rows = $this->itemImportModel->getPricesForItem($id);
+        $bySupplier = [];
+        foreach ($rows as $p) {   // ordered: supplier ASC, date DESC, id DESC
+            $bySupplier[(int)$p['supplier_id']][] = $p;
+        }
+
+        $suppliers = [];
+        foreach ($bySupplier as $sid => $list) {
+            $prices = [];
+            $prev = null;
+            $all = [];
+            foreach ($list as $r) {
+                $val = (float)$r['price'];
+                $all[] = $val;
+                $prices[] = [
+                    'id' => (int)$r['id'],
+                    'price' => $val,
+                    'effective_date' => $r['effective_date'],
+                    'remarks' => $r['remarks'],
+                    'delta' => $prev === null ? null : round($val - $prev, 2)
+                ];
+                $prev = $val;
+            }
+            $suppliers[] = [
+                'supplier_id' => $sid,
+                'supplier_name' => $list[0]['supplier_name'],
+                'status' => (int)$list[0]['supplier_status'],
+                'count' => count($list),
+                'latest' => $prices[0]['price'],
+                'latest_date' => $prices[0]['effective_date'],
+                'delta' => $prices[0]['delta'],
+                'min' => min($all),
+                'max' => max($all),
+                'prices' => $prices
+            ];
+        }
+
+        echo json_encode([
+            'success' => true,
+            'item' => $item,
+            'active_suppliers' => $this->supplierModel->getAll(true),
+            'suppliers' => $suppliers
+        ]);
+        exit;
+    }
+
+    public function itemPriceAdd() {
+        header('Content-Type: application/json');
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            echo json_encode(['success' => false, 'error' => 'Invalid request.']);
+            exit;
+        }
+        $itemId = (int)($_POST['item_id'] ?? 0);
+        $item = $itemId > 0 ? $this->itemImportModel->getItemById($itemId) : null;
+        if (!$item) {
+            echo json_encode(['success' => false, 'error' => 'Item not found.']);
+            exit;
+        }
+
+        $supplierId = (int)($_POST['supplier_id'] ?? 0);
+        $priceRaw = trim($_POST['price'] ?? '');
+        // Date is optional in the modal (field removed) — stamp today server-side.
+        $date = trim($_POST['effective_date'] ?? '') ?: date('Y-m-d');
+        $remarks = trim($_POST['remarks'] ?? '') ?: null;
+
+        if ($supplierId <= 0 || !$this->supplierModel->getById($supplierId)) {
+            echo json_encode(['success' => false, 'error' => 'Please select a valid supplier.']);
+            exit;
+        }
+        if ($priceRaw === '' || !is_numeric($priceRaw) || (float)$priceRaw < 0) {
+            echo json_encode(['success' => false, 'error' => 'Price must be a number greater than or equal to 0.']);
+            exit;
+        }
+        $dt = \DateTime::createFromFormat('Y-m-d', $date);
+        if (!$dt || $dt->format('Y-m-d') !== $date) {
+            echo json_encode(['success' => false, 'error' => 'Invalid effective date.']);
+            exit;
+        }
+
+        $price = round((float)$priceRaw, 2);
+        $priceId = $this->itemImportModel->addPrice([
+            'item_id' => $itemId,
+            'supplier_id' => $supplierId,
+            'price' => $price,
+            'effective_date' => $date,
+            'remarks' => $remarks,
+            'created_by' => $_SESSION['user_id']
+        ]);
+        $this->itemImportModel->syncItemAmount($itemId);
+
+        AuditModel::log($_SESSION['user_id'], 'CREATE', 'admin',
+            "Price added for {$item['item_code']}: ₱" . number_format($price, 2) . " @ {$date}",
+            null,
+            ['supplier_id' => $supplierId, 'price' => $price, 'effective_date' => $date, 'remarks' => $remarks],
+            'item_price', $priceId);
+
+        echo json_encode(['success' => true, 'message' => 'Price entry added.']);
+        exit;
+    }
+
+    public function itemPriceDelete() {
+        header('Content-Type: application/json');
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            echo json_encode(['success' => false, 'error' => 'Invalid request.']);
+            exit;
+        }
+        $id = (int)($_POST['id'] ?? 0);
+
+        $affectedItemId = $id > 0 ? $this->itemImportModel->deletePrice($id) : null;
+        if ($affectedItemId === null) {
+            echo json_encode(['success' => false, 'error' => 'Price entry not found.']);
+            exit;
+        }
+        $this->itemImportModel->syncItemAmount($affectedItemId);
+
+        AuditModel::log($_SESSION['user_id'], 'DELETE', 'admin',
+            'Deleted price entry #' . $id . ' (item #' . $affectedItemId . ')',
+            ['id' => $id, 'item_id' => $affectedItemId], null,
+            'item_price', $id);
+
+        echo json_encode(['success' => true, 'message' => 'Price entry deleted.']);
+        exit;
+    }
+
+    /** Delete Supplier: drop every price row this supplier has for the item. */
+    public function itemSupplierRemove() {
+        header('Content-Type: application/json');
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            echo json_encode(['success' => false, 'error' => 'Invalid request.']);
+            exit;
+        }
+        $itemId = (int)($_POST['item_id'] ?? 0);
+        $supplierId = (int)($_POST['supplier_id'] ?? 0);
+
+        $item = $itemId > 0 ? $this->itemImportModel->getItemById($itemId) : null;
+        $supplier = $supplierId > 0 ? $this->supplierModel->getById($supplierId) : null;
+        if (!$item || !$supplier) {
+            echo json_encode(['success' => false, 'error' => 'Item or supplier not found.']);
+            exit;
+        }
+
+        $affected = $this->itemImportModel->deletePricesForSupplier($itemId, $supplierId);
+        if ($affected === null) {
+            echo json_encode(['success' => false, 'error' => 'No prices found for that supplier.']);
+            exit;
+        }
+        $this->itemImportModel->syncItemAmount($itemId);
+
+        AuditModel::log($_SESSION['user_id'], 'DELETE', 'admin',
+            "Supplier removed from {$item['item_code']}: " . $supplier['supplier_name'] . ' (all price entries)',
+            ['item_id' => $itemId, 'supplier_id' => $supplierId], null,
+            'item_price', $itemId);
+
+        echo json_encode(['success' => true, 'message' => 'Supplier removed from this item.']);
         exit;
     }
 

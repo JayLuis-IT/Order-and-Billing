@@ -9,7 +9,7 @@
     <link href="public/css/sweetalert2.min.css" rel="stylesheet">
     <script src="public/js/sweetalert2.min.js"></script>
     <script src="public/js/dialogs.js"></script>
-    <link href="public/css/style.css" rel="stylesheet">
+    <link href="public/css/style.css?v=<?= filemtime(BASE_PATH . 'public/css/style.css') ?>" rel="stylesheet">
     <style>
         :root {
             --sidebar-bg: #1a2332;
@@ -94,6 +94,11 @@
                         </a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link <?= (($_GET['controller'] ?? '') === 'pr') ? 'active' : '' ?>" href="?controller=pr">
+                            <i class="bi bi-file-earmark-text me-2"></i>Purchase Request
+                        </a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link <?= in_array($currentAction, ['deliveries', 'viewDelivery']) ? 'active' : '' ?>" href="?controller=finance&action=deliveries">
                             <i class="bi bi-receipt me-2"></i>Sales Invoice
                             <?php if ($pendingSIcount > 0): ?>
@@ -104,6 +109,11 @@
                     <li class="nav-item">
                         <a class="nav-link <?= in_array($currentAction, ['priceList', 'priceListCreate', 'priceListUpdate', 'priceListToggle']) ? 'active' : '' ?>" href="?controller=finance&action=priceList">
                             <i class="bi bi-tag me-2"></i>Price List
+                        </a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= in_array($currentAction, ['glAccounts', 'glAccountCreate', 'glAccountUpdate', 'glAccountToggleStatus', 'glAccountImportForm', 'glAccountImportPreview', 'glAccountImportConfirm', 'glAccountImportTemplate']) ? 'active' : '' ?>" href="?controller=finance&action=glAccounts">
+                            <i class="bi bi-journal-text me-2"></i>GL Account
                         </a>
                     </li>
                     <li class="nav-item">

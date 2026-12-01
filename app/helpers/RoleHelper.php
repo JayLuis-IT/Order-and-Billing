@@ -44,6 +44,7 @@ class RoleHelper
         ],
         'items_view' => ['items', 'getItemBalances'],
         'items_manage' => ['storeItem', 'adjustItemSoh', 'itemImportForm', 'itemImportPreview', 'itemImportConfirm'],
+        'suppliers' => ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus'],
         'purchasing_po' => [
             'purchasingPo', 'createPurchasingPo', 'processPurchasingPo', 'batchProcessPurchasingPo',
             'processMrpGroupPo',
@@ -68,18 +69,19 @@ class RoleHelper
         'lmr' => ['lmrEntry'],
     ];
 
-    /** Read-only lookup endpoints any warehouse role may call (pages depend on them). */
+    /** Read-only lookup/print endpoints any warehouse role may call. */
     private const WHSE_SHARED_ACTIONS = [
         'getPODetails', 'getItemsByCustomer', 'getCustomerPOs', 'getItemBomInfo',
         'getItemBalances', 'getSuppliers', 'searchItems', 'getItemBoms', 'getBomComponents',
         'getLotsByPOItem', 'getPoFullDetails', 'mrpRunDetail', 'printPurchasingPo',
+        'printPoForm',
     ];
 
     private const WHSE_ROLE_GROUPS = [
         'whse_admin'       => '*',
         'whse_officer'     => ['dashboard', 'deliveries', 'receiving_po', 'items_view', 'activity_logs', 'reports'],
         'whse_ppic'        => ['dashboard', 'customer_po', 'mrp_sheet', 'lmr', 'activity_logs'],
-        'whse_procurement' => ['dashboard', 'purchasing_po', 'supplier_orders', 'items_view'],
+        'whse_procurement' => ['dashboard', 'purchasing_po', 'supplier_orders', 'items_view', 'suppliers'],
         'whse_receiving'   => ['dashboard', 'stock_movement', 'items_view'],
     ];
 
@@ -156,7 +158,13 @@ class RoleHelper
         if ($department === 'warehouse' || $department === 'qc') {
             return '?controller=' . $department;
         }
-        return '?controller=' . ($department !== '' ? $department : 'admin');
+        $known = ['admin', 'production', 'finance', 'qa', 'rnd'];
+        if ($department !== '' && in_array($department, $known, true)) {
+            return '?controller=' . $department;
+        }
+        // Unknown/empty department means a stale or corrupted session —
+        // sending the user to admin would create a redirect loop.
+        return '?controller=auth&action=logout';
     }
 
     // ─── Permission checks ────────────────────────────────────────────────────
@@ -216,14 +224,20 @@ class RoleHelper
         $all = [
             ['label' => 'Dashboard', 'href' => '?controller=warehouse', 'icon' => 'bi-speedometer2',
              'activeActions' => ['']],
+            ['label' => 'Purchase Request Form', 'href' => '?controller=pr', 'icon' => 'bi-file-earmark-text',
+             'activeActions' => ['index']],
             ['label' => 'Customer PO', 'href' => '?controller=warehouse&action=purchaseOrders', 'icon' => 'bi-cart3',
              'activeActions' => ['purchaseOrders', 'createPO', 'editPO', 'viewPO']],
             ['label' => 'Deliveries', 'href' => '?controller=warehouse&action=deliveries', 'icon' => 'bi-truck',
              'activeActions' => ['deliveries', 'createDelivery', 'createMultipleDelivery', 'readyToDeliver', 'printDR', 'printDRPreview', 'backloadDelivery', 'viewBackloads', 'reportDelivery']],
+            ['label' => 'MRP Request', 'href' => '?controller=warehouse&action=purchasingPo', 'icon' => 'bi-cart3',
+             'activeActions' => ['purchasingPo', 'createPurchasingPo']],
             ['label' => 'Item Master List', 'href' => '?controller=warehouse&action=items', 'icon' => 'bi-box-seam',
              'activeActions' => ['items', 'itemImportForm', 'itemImportPreview', 'itemImportConfirm']],
-            ['label' => 'Purchasing PO', 'href' => '?controller=warehouse&action=purchasingPo', 'icon' => 'bi-cart3',
-             'activeActions' => ['purchasingPo', 'createPurchasingPo']],
+            ['label' => 'Suppliers', 'href' => '?controller=warehouse&action=suppliers', 'icon' => 'bi-truck',
+             'activeActions' => ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus']],
+            ['label' => 'Purchased Order', 'href' => '?controller=pr&action=procurement', 'icon' => 'bi-file-earmark-text',
+             'activeActions' => ['procurement']],
             ['label' => 'MRP Approval', 'href' => '?controller=warehouse&action=mrpApproval', 'icon' => 'bi-shield-check',
              'activeActions' => ['mrpApproval'], 'badge' => 'mrpApproval'],
             ['label' => 'Receiving Purchasing PO', 'href' => '?controller=warehouse&action=receivingPo', 'icon' => 'bi-box-arrow-in-down',
@@ -254,20 +268,20 @@ class RoleHelper
     {
         switch ($role) {
             case 'whse_admin':
-                return ['Dashboard', 'Customer PO', 'Deliveries', 'Item Master List', 'Purchasing PO',
-                    'MRP Approval', 'Receiving Purchasing PO', 'Stock In/Out', 'LMR Entry', 'MRP Sheet',
-                    'Activity Logs', 'Reports'];
+                return ['Dashboard', 'Purchase Request Form', 'Customer PO', 'Deliveries', 'Item Master List',
+                    'MRP Request', 'Purchased Order', 'MRP Approval', 'Receiving Purchasing PO',
+                    'Stock In/Out', 'LMR Entry', 'MRP Sheet', 'Activity Logs', 'Reports'];
             case 'whse_officer':
-                return ['Dashboard', 'Deliveries', 'Receiving Purchasing PO', 'Item Master List',
-                    'Activity Logs', 'Reports'];
+                return ['Dashboard', 'Purchase Request Form', 'Deliveries', 'Receiving Purchasing PO',
+                    'Item Master List', 'Activity Logs', 'Reports'];
             case 'whse_ppic':
-                return ['Dashboard', 'Customer PO', 'LMR Entry', 'MRP Sheet', 'Activity Logs'];
+                return ['Dashboard', 'Purchase Request Form', 'Customer PO', 'LMR Entry', 'MRP Sheet', 'Activity Logs'];
             case 'whse_procurement':
-                return ['Dashboard', 'Purchasing PO', 'Item Master List'];
+                return ['Dashboard', 'Purchase Request Form', 'MRP Request', 'Suppliers', 'Purchased Order', 'Item Master List'];
             case 'whse_receiving':
-                return ['Dashboard', 'Stock In/Out', 'Item Master List'];
+                return ['Dashboard', 'Purchase Request Form', 'Stock In/Out', 'Item Master List'];
             default:
-                return ['Dashboard'];
+                return ['Dashboard', 'Purchase Request Form'];
         }
     }
 

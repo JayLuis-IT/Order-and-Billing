@@ -9,7 +9,7 @@
     <link href="public/css/sweetalert2.min.css" rel="stylesheet">
     <script src="public/js/sweetalert2.min.js"></script>
     <script src="public/js/dialogs.js"></script>
-    <link href="public/css/style.css" rel="stylesheet">
+    <link href="public/css/style.css?v=<?= filemtime(BASE_PATH . 'public/css/style.css') ?>" rel="stylesheet">
     <style>
         :root {
             --sidebar-bg: #1a2332;
@@ -127,6 +127,21 @@
 <li class="nav-item">
 <a class="nav-link <?= in_array($currentAction, ['boms', 'bomCreate', 'bomEdit', 'bomUpdate', 'bomDelete', 'bomAddItem', 'bomUpdateItem', 'bomRemoveItem', 'bomImportPreview', 'bomImportConfirm']) ? 'active' : '' ?>" href="?controller=rnd&action=boms">
 <i class="bi bi-diagram-3 me-2"></i>BOM Components
+</a>
+</li>
+<li class="nav-item">
+<a class="nav-link <?= (($_GET['controller'] ?? '') === 'pr') ? 'active' : '' ?>" href="?controller=pr">
+<i class="bi bi-file-earmark-text me-2"></i>Purchase Request
+</a>
+</li>
+<li class="nav-item">
+<a class="nav-link <?= $currentAction === 'items' ? 'active' : '' ?>" href="?controller=rnd&action=items">
+<i class="bi bi-box-seam me-2"></i>Item Master List
+</a>
+</li>
+<li class="nav-item">
+<a class="nav-link <?= in_array($currentAction, ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus']) ? 'active' : '' ?>" href="?controller=rnd&action=suppliers">
+<i class="bi bi-truck me-2"></i>Suppliers
 </a>
 </li>
 </ul>
