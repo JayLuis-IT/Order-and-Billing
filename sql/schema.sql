@@ -1,5 +1,5 @@
 -- Manufacturing Management System Database Schema
--- Generated from the live `manufacturing_mgmt` database on 2026-11-19 (MariaDB 10.4.32).
+-- Generated from the live `manufacturing_mgmt` database on 2026-11-26 (MariaDB 10.4.32).
 -- Regenerate with:
 --   mysqldump -u root --no-data --skip-add-drop-table --routines=FALSE --triggers=FALSE manufacturing_mgmt
 -- Normalized for repo use: CREATE TABLE IF NOT EXISTS, AUTO_INCREMENT counters stripped,
@@ -936,6 +936,7 @@ CREATE TABLE IF NOT EXISTS `purchase_request_suppliers` (
   `pri_id` int(10) unsigned DEFAULT NULL,
   `supplier_id` int(11) NOT NULL,
   `price` decimal(15,2) NOT NULL DEFAULT 0.00,
+  `is_approved` tinyint(1) NOT NULL DEFAULT 0,
   `created_by` int(11) DEFAULT NULL,
   `date_created` datetime DEFAULT current_timestamp(),
   `remove` tinyint(1) DEFAULT 0 COMMENT '0=active, 1=soft deleted',
@@ -964,7 +965,7 @@ CREATE TABLE IF NOT EXISTS `purchase_requests` (
   `date_created` date NOT NULL,
   `classification` enum('new','repeat_order') NOT NULL DEFAULT 'new',
   `priority` enum('immediate','standard') NOT NULL DEFAULT 'standard',
-  `status` enum('pending','submitted','approved','in_process') NOT NULL DEFAULT 'pending',
+  `status` enum('pending','for_approval','submitted','approved','in_process') NOT NULL DEFAULT 'pending',
   `prepared_by` varchar(120) DEFAULT NULL,
   `checked_by` varchar(120) DEFAULT NULL,
   `approved_by_name` varchar(120) DEFAULT NULL,
@@ -1224,6 +1225,25 @@ CREATE TABLE IF NOT EXISTS `stock_movements` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `supplier_bank_accounts`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `supplier_bank_accounts` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `supplier_id` int(11) NOT NULL,
+  `bank_name` varchar(150) NOT NULL,
+  `account_number` varchar(50) NOT NULL,
+  `date_created` datetime DEFAULT current_timestamp(),
+  `last_update` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_sba_supplier` (`supplier_id`),
+  CONSTRAINT `fk_sba_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`supplier_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `supplier_orders`
 --
 
@@ -1244,6 +1264,7 @@ CREATE TABLE IF NOT EXISTS `supplier_orders` (
   `received_by` int(11) DEFAULT NULL,
   `remarks` text DEFAULT NULL,
   `po_ref` varchar(50) DEFAULT NULL,
+  `source_ref` varchar(30) DEFAULT NULL,
   `created_by` int(11) NOT NULL,
   `po_id` int(11) DEFAULT NULL,
   `remove` tinyint(1) DEFAULT 0,
@@ -1286,6 +1307,44 @@ CREATE TABLE IF NOT EXISTS `suppliers` (
   `status` tinyint(1) DEFAULT 1 COMMENT '0=inactive, 1=active',
   `remove` tinyint(1) DEFAULT 0 COMMENT '0=active, 1=soft deleted',
   `last_update` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  `short_name` varchar(50) DEFAULT NULL,
+  `city` varchar(100) DEFAULT NULL,
+  `province` varchar(100) DEFAULT NULL,
+  `country` varchar(100) DEFAULT NULL,
+  `zip_code` varchar(20) DEFAULT NULL,
+  `fax` varchar(50) DEFAULT NULL,
+  `hold_code` varchar(50) DEFAULT NULL,
+  `pay_tolerance_days` int(11) DEFAULT NULL,
+  `payee_type` varchar(50) DEFAULT NULL,
+  `vat_number` varchar(50) DEFAULT NULL,
+  `tax_id_number` varchar(50) DEFAULT NULL,
+  `branch_code` varchar(30) DEFAULT NULL,
+  `contact_position` varchar(100) DEFAULT NULL,
+  `business_style` varchar(100) DEFAULT NULL,
+  `currency` varchar(50) NOT NULL DEFAULT 'PHILIPPINE PESO',
+  `contractor_site` varchar(100) DEFAULT NULL,
+  `discount_1` decimal(9,4) NOT NULL DEFAULT 0.0000,
+  `discount_2` decimal(9,4) NOT NULL DEFAULT 0.0000,
+  `discount_3` decimal(9,4) NOT NULL DEFAULT 0.0000,
+  `po_printing_export` tinyint(1) NOT NULL DEFAULT 0,
+  `export_path` varchar(255) DEFAULT NULL,
+  `ship_via` varchar(50) NOT NULL DEFAULT 'AIR',
+  `eob_point` varchar(100) DEFAULT NULL,
+  `tax_code` varchar(50) DEFAULT NULL,
+  `wtax_code` varchar(50) DEFAULT NULL,
+  `tax_inclusive` tinyint(1) NOT NULL DEFAULT 0,
+  `subcontractor` enum('No','Yes') NOT NULL DEFAULT 'No',
+  `rating_flexibility` decimal(5,2) DEFAULT NULL,
+  `rating_technical` decimal(5,2) DEFAULT NULL,
+  `supplier_type` varchar(100) DEFAULT NULL,
+  `attention_to` varchar(100) DEFAULT NULL,
+  `credit_term` varchar(50) DEFAULT NULL,
+  `alternate_payee` varchar(100) DEFAULT NULL,
+  `credit_limit` decimal(15,2) NOT NULL DEFAULT 0.00,
+  `payment_mode` varchar(50) DEFAULT NULL,
+  `credit_expiry` date DEFAULT NULL,
+  `payor_bank` varchar(100) DEFAULT NULL,
+  `delivery_method` varchar(100) DEFAULT NULL,
   PRIMARY KEY (`supplier_id`),
   UNIQUE KEY `supplier_code` (`supplier_code`),
   KEY `idx_status` (`status`),
@@ -1401,5 +1460,5 @@ SET character_set_client = @saved_cs_client;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-11-19 16:08:14
+-- Dump completed on 2026-11-26 15:44:13
 

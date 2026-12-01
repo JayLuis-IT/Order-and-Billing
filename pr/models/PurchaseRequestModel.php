@@ -9,7 +9,7 @@ class PurchaseRequestModel extends BaseModel
     protected $table = 'purchase_requests';
 
     /**
-     * Next PR number: PR-YYYY-#### with a single global, continuous
+     * Next PRF number: PRF-YYYY-### with a single global, continuous
      * sequence across ALL departments/users (and across years — only the
      * YYYY part reflects the creation year, the counter never resets).
      * Soft-deleted rows are counted too so numbers are never reused.
@@ -25,7 +25,7 @@ class PurchaseRequestModel extends BaseModel
                 $max = max($max, (int) $m[1]);
             }
         }
-        return sprintf('PR-%s-%04d', $year, $max + 1);
+        return sprintf('PRF-%s-%03d', $year, $max + 1);
     }
 
     /**
@@ -96,11 +96,12 @@ class PurchaseRequestModel extends BaseModel
 
     /** Supplier quotes for a PR; LEFT JOIN keeps rows visible even if the
      *  supplier master is later soft-deleted. Rows carry pri_id so the modal
-     *  and print can merge quotes into their requested-item row. */
+     *  and print can merge quotes into their requested-item row, and
+     *  is_approved marks the quote the System Admin chose for that item. */
     public function getSuppliersForPr(int $prId): array
     {
         $stmt = self::getConnection()->prepare(
-            "SELECT prs.id, prs.pri_id, prs.supplier_id, prs.price, prs.date_created, s.supplier_name, s.status AS supplier_status
+            "SELECT prs.id, prs.pri_id, prs.supplier_id, prs.price, prs.is_approved, prs.date_created, s.supplier_name, s.status AS supplier_status
              FROM purchase_request_suppliers prs
              LEFT JOIN suppliers s ON s.supplier_id = prs.supplier_id
              WHERE prs.pr_id = :pr_id AND prs.remove = 0
@@ -139,13 +140,25 @@ class PurchaseRequestModel extends BaseModel
         }
     }
 
-    /** Procurement submitted quotes: pending -> submitted. Returns true when a
-     *  row actually changed (only the pending transition is allowed). */
+    /** Procurement finished quoting: pending -> for_approval (waiting on the
+     *  System Admin to pick the approved supplier per item). */
+    public function markForApproval(int $prId): bool
+    {
+        $stmt = self::getConnection()->prepare(
+            "UPDATE purchase_requests SET status = 'for_approval'
+             WHERE pr_id = :pr_id AND remove = 0 AND status = 'pending'"
+        );
+        $stmt->execute(['pr_id' => $prId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /** System Admin picked the approved suppliers: for_approval -> submitted
+     *  (back to the requestor to print, sign and approve). */
     public function markSubmitted(int $prId): bool
     {
         $stmt = self::getConnection()->prepare(
             "UPDATE purchase_requests SET status = 'submitted'
-             WHERE pr_id = :pr_id AND remove = 0 AND status = 'pending'"
+             WHERE pr_id = :pr_id AND remove = 0 AND status = 'for_approval'"
         );
         $stmt->execute(['pr_id' => $prId]);
         return $stmt->rowCount() > 0;

@@ -9,7 +9,7 @@
     <link href="public/css/sweetalert2.min.css" rel="stylesheet">
     <script src="public/js/sweetalert2.min.js"></script>
     <script src="public/js/dialogs.js"></script>
-    <link href="public/css/style.css" rel="stylesheet">
+    <link href="public/css/style.css?v=<?= filemtime(BASE_PATH . 'public/css/style.css') ?>" rel="stylesheet">
     <style>
         :root {
             --sidebar-bg: #1a2332;
@@ -97,9 +97,10 @@
                 <ul class="nav flex-column sidebar-menu">
                     <?php foreach ($sideMenu as $menuItem): ?>
                         <?php
+                        // Detect by href (rename-proof): the queue vs the list.
                         $isLmrItem = ($menuItem['label'] ?? '') === 'LMR Entry';
-                        $isPrItem = ($menuItem['label'] ?? '') === 'Purchase Requests';
-                        $isPrReqItem = ($menuItem['label'] ?? '') === 'Purchase Request';
+                        $isPrItem = ($menuItem['href'] ?? '') === '?controller=pr&action=procurement';
+                        $isPrReqItem = ($menuItem['href'] ?? '') === '?controller=pr';
                         $controller = $_GET['controller'] ?? '';
                         $prAction = $_GET['action'] ?? '';
                         if ($isLmrItem) {

@@ -259,6 +259,14 @@ document.addEventListener('DOMContentLoaded', function() {
             return;
         }
         itemsState = items.map(function(it) {
+            // Prefill the draft quote from the item's Default supplier + current
+            // price (items.supplier_id / item_amount). Supplier only when it is
+            // an active supplier in the dropdown; price whenever > 0.
+            const defId = (it.default_supplier_id !== null && it.default_supplier_id !== undefined &&
+                SUPPLIERS.some(function(s) { return s.id === Number(it.default_supplier_id); }))
+                ? String(it.default_supplier_id) : '';
+            const price = (it.current_price !== null && it.current_price !== undefined && Number(it.current_price) > 0)
+                ? Number(it.current_price).toFixed(2) : '';
             return {
                 pri_id: it.pri_id,
                 code: it.item_code || '',
@@ -268,8 +276,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 qty: it.qty ?? '',
                 uom: it.uom || '',
                 pref: it.preferred_supplier || '',
-                // one blank draft row per requested item
-                quotes: [{ supplier: '', price: '' }]
+                quotes: [{ supplier: defId, price: price }]
             };
         });
         renderItems();

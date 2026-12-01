@@ -1036,6 +1036,11 @@ class RndController {
             $data['total'] = $pagination['total'];
         }
         $data['search'] = $search;
+        // Bank rows ride along so the edit button's JSON payload is complete.
+        $banksMap = $this->supplierModel->getBanksMap(array_column($data['suppliers'], 'supplier_id'));
+        foreach ($data['suppliers'] as $i => $s) {
+            $data['suppliers'][$i]['banks'] = $banksMap[(int) $s['supplier_id']] ?? [];
+        }
         $data['supController'] = 'rnd';
         $data['page_title'] = 'Supplier Management';
         $this->renderAdmin('suppliers/index', $data);
@@ -1048,42 +1053,38 @@ class RndController {
             exit;
         }
 
-        $code = trim($_POST['supplier_code'] ?? '');
-        $name = trim($_POST['supplier_name'] ?? '');
-        $email = trim($_POST['email'] ?? '');
-
-        if ($code === '' || $name === '') {
+        [$data, $banks, $err] = SupplierModel::inputFromPost($_POST);
+        if ($err !== null) {
+            $_SESSION['error'] = $err;
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['supplier_code'] === '' || $data['supplier_name'] === '') {
             $_SESSION['error'] = 'Supplier code and name are required.';
             header('Location: ' . $back);
             exit;
         }
-        if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        if ($data['email'] && !filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
             $_SESSION['error'] = 'Invalid email address.';
             header('Location: ' . $back);
             exit;
         }
-        if ($this->supplierModel->getByCode($code)) {
+        if ($this->supplierModel->getByCode($data['supplier_code'])) {
             $_SESSION['error'] = 'Supplier code already exists.';
             header('Location: ' . $back);
             exit;
         }
 
         try {
-            $id = $this->supplierModel->create([
-                'supplier_code' => $code,
-                'supplier_name' => $name,
-                'contact_person' => trim($_POST['contact_person'] ?? '') ?: null,
-                'phone' => trim($_POST['phone'] ?? '') ?: null,
-                'email' => $email ?: null,
-                'address' => trim($_POST['address'] ?? '') ?: null
-            ]);
-            AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd', 'Created supplier: ' . $name, null, [
-                'supplier_code' => $code,
-                'supplier_name' => $name
-            ], 'supplier', (int)$id);
+            $id = $this->supplierModel->create($data, $banks);
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd', 'Created supplier: ' . $data['supplier_name'], null, [
+                'supplier_code' => $data['supplier_code'],
+                'supplier_name' => $data['supplier_name'],
+                'banks' => count($banks),
+            ], 'supplier', (int) $id);
             $_SESSION['success'] = 'Supplier created successfully';
         } catch (\PDOException $e) {
-            $_SESSION['error'] = 'Supplier code already exists.';
+            $_SESSION['error'] = $this->getDbErrorMessage($e, 'supplier_code', 'Supplier code');
         }
 
         header('Location: ' . $back);
@@ -1105,21 +1106,23 @@ class RndController {
             exit;
         }
 
-        $code = trim($_POST['supplier_code'] ?? '');
-        $name = trim($_POST['supplier_name'] ?? '');
-        $email = trim($_POST['email'] ?? '');
-
-        if ($code === '' || $name === '') {
+        [$data, $banks, $err] = SupplierModel::inputFromPost($_POST);
+        if ($err !== null) {
+            $_SESSION['error'] = $err;
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($data['supplier_code'] === '' || $data['supplier_name'] === '') {
             $_SESSION['error'] = 'Supplier code and name are required.';
             header('Location: ' . $back);
             exit;
         }
-        if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        if ($data['email'] && !filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
             $_SESSION['error'] = 'Invalid email address.';
             header('Location: ' . $back);
             exit;
         }
-        $byCode = $this->supplierModel->getByCode($code);
+        $byCode = $this->supplierModel->getByCode($data['supplier_code']);
         if ($byCode && (int)$byCode['supplier_id'] !== $id) {
             $_SESSION['error'] = 'Supplier code already exists.';
             header('Location: ' . $back);
@@ -1127,21 +1130,15 @@ class RndController {
         }
 
         try {
-            $this->supplierModel->update($id, [
-                'supplier_code' => $code,
-                'supplier_name' => $name,
-                'contact_person' => trim($_POST['contact_person'] ?? '') ?: null,
-                'phone' => trim($_POST['phone'] ?? '') ?: null,
-                'email' => $email ?: null,
-                'address' => trim($_POST['address'] ?? '') ?: null
-            ]);
+            $this->supplierModel->update($id, $data, $banks);
             AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', 'Updated supplier: ' . $existing['supplier_name'], $existing, [
-                'supplier_code' => $code,
-                'supplier_name' => $name
+                'supplier_code' => $data['supplier_code'],
+                'supplier_name' => $data['supplier_name'],
+                'banks' => count($banks),
             ], 'supplier', $id);
             $_SESSION['success'] = 'Supplier updated successfully';
         } catch (\PDOException $e) {
-            $_SESSION['error'] = 'Supplier code already exists.';
+            $_SESSION['error'] = $this->getDbErrorMessage($e, 'supplier_code', 'Supplier code');
         }
 
         header('Location: ' . $back);

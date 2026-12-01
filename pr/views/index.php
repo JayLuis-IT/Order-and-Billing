@@ -2,6 +2,7 @@
     <div class="d-flex gap-2 flex-wrap">
         <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === '' ? 'active' : '' ?>" href="?controller=pr">All</a>
         <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === 'pending' ? 'active' : '' ?>" href="?controller=pr&status=pending">Pending</a>
+        <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === 'for_approval' ? 'active' : '' ?>" href="?controller=pr&status=for_approval">For Approval</a>
         <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === 'submitted' ? 'active' : '' ?>" href="?controller=pr&status=submitted">Submitted</a>
         <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === 'approved' ? 'active' : '' ?>" href="?controller=pr&status=approved">Approved</a>
         <a class="btn btn-outline-secondary btn-sm <?= $statusFilter === 'in_process' ? 'active' : '' ?>" href="?controller=pr&status=in_process">In Process</a>
@@ -20,7 +21,7 @@
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-light">
                     <tr>
-                        <th>PR Number</th>
+                        <th>PRF Number</th>
                         <th>Date</th>
                         <th>Department</th>
                         <th>Purpose / Project</th>
@@ -35,6 +36,7 @@
                     <tr><td colspan="8" class="text-center text-muted py-4">No purchase requests yet. Click "Add Request" to submit one.</td></tr>
                     <?php endif; ?>
                     <?php foreach ($requests as $r): ?>
+                    <?php $formalPr = ($r['status'] === 'in_process') ? ($prsByPrf[(int) $r['pr_id']] ?? null) : null; ?>
                     <tr>
                         <td class="fw-semibold"><?= htmlspecialchars($r['pr_number']) ?></td>
                         <td><?= htmlspecialchars(date('M d, Y', strtotime($r['date_created']))) ?></td>
@@ -51,6 +53,8 @@
                         <td>
                             <?php if ($r['status'] === 'pending'): ?>
                             <span class="badge bg-secondary">Pending</span>
+                            <?php elseif ($r['status'] === 'for_approval'): ?>
+                            <span class="badge bg-primary">For Approval</span>
                             <?php elseif ($r['status'] === 'submitted'): ?>
                             <span class="badge bg-warning text-dark">Submitted</span>
                             <?php elseif ($r['status'] === 'approved'): ?>
@@ -61,12 +65,26 @@
                         </td>
                         <td class="text-end">
                             <div class="d-inline-flex gap-1">
-                                <?php $formalPr = ($r['status'] === 'in_process') ? ($prsByPrf[(int) $r['pr_id']] ?? null) : null; ?>
                                 <a class="btn btn-sm btn-outline-primary tt" data-bs-placement="bottom"
                                    target="_blank" href="?controller=pr&action=<?= $formalPr ? 'printPr&id=' . (int) $formalPr['pr_id'] : 'print&id=' . (int) $r['pr_id'] ?>"
                                    title="<?= $formalPr ? 'Print PR ' . htmlspecialchars($formalPr['pr_number']) : 'Print PR' ?>" aria-label="Print PR">
                                     <i class="bi bi-printer"></i>
                                 </a>
+                                <?php if (($isAdmin ?? false) && $r['status'] === 'for_approval'): ?>
+                                <button type="button" class="btn btn-sm btn-outline-primary tt" data-bs-placement="bottom"
+                                        data-bs-toggle="modal" data-bs-target="#supplierApprovalModal"
+                                        data-pr-id="<?= (int) $r['pr_id'] ?>"
+                                        data-pr-number="<?= htmlspecialchars($r['pr_number']) ?>"
+                                        data-date="<?= htmlspecialchars(date('M d, Y', strtotime($r['date_created']))) ?>"
+                                        data-department="<?= htmlspecialchars(deptLabel($r['department'])) ?>"
+                                        data-purpose="<?= htmlspecialchars($r['purpose']) ?>"
+                                        data-priority="<?= $r['priority'] === 'immediate' ? 'Immediate' : 'Standard' ?>"
+                                        data-requestor="<?= htmlspecialchars($r['creator_full_name'] ?? ($r['prepared_by'] ?? '')) ?>"
+                                        data-json="<?= htmlspecialchars(json_encode($approvalData[(int) $r['pr_id']] ?? []), ENT_QUOTES, 'UTF-8', true) ?>"
+                                        title="Approve Suppliers" aria-label="Approve Suppliers">
+                                    <i class="bi bi-check2-circle"></i>
+                                </button>
+                                <?php endif; ?>
                                 <?php if (($canProcess ?? false) && $r['status'] === 'pending'): ?>
                                 <button type="button" class="btn btn-sm btn-outline-warning tt" data-bs-placement="bottom"
                                         data-bs-toggle="modal" data-bs-target="#supplierPriceModal"
@@ -77,21 +95,6 @@
                                         data-purpose="<?= htmlspecialchars($r['purpose']) ?>"
                                         data-priority="<?= $r['priority'] === 'immediate' ? 'Immediate' : 'Standard' ?>"
                                         data-requestor="<?= htmlspecialchars($r['creator_full_name'] ?? ($r['prepared_by'] ?? '')) ?>"
-                                        data-back="list"
-                                        title="Process" aria-label="Process">
-                                    <i class="bi bi-gear"></i>
-                                </button>
-                                <?php endif; ?>
-                                <?php if (($canProcess ?? false) && $r['status'] === 'approved'): ?>
-                                <button type="button" class="btn btn-sm btn-outline-warning tt" data-bs-placement="bottom"
-                                        data-bs-toggle="modal" data-bs-target="#processPrModal"
-                                        data-pr-id="<?= (int) $r['pr_id'] ?>"
-                                        data-pr-number="<?= htmlspecialchars($r['pr_number']) ?>"
-                                        data-date="<?= htmlspecialchars(date('M d, Y', strtotime($r['date_created']))) ?>"
-                                        data-department="<?= htmlspecialchars(deptLabel($r['department'])) ?>"
-                                        data-purpose="<?= htmlspecialchars($r['purpose']) ?>"
-                                        data-priority="<?= $r['priority'] === 'immediate' ? 'Immediate' : 'Standard' ?>"
-                                        data-items="<?= (int) $r['item_count'] ?>"
                                         data-back="list"
                                         title="Process" aria-label="Process">
                                     <i class="bi bi-gear"></i>
@@ -132,7 +135,9 @@
 <?php include __DIR__ . '/_prf_form.php'; ?>
 <?php if ($canProcess ?? false): ?>
 <?php include __DIR__ . '/_supplier_price_modal.php'; ?>
-<?php include __DIR__ . '/_process_modal.php'; ?>
+<?php endif; ?>
+<?php if ($isAdmin ?? false): ?>
+<?php include __DIR__ . '/_supplier_approval_modal.php'; ?>
 <?php endif; ?>
 
 <!-- Approve (attach signed PRF) Modal -->

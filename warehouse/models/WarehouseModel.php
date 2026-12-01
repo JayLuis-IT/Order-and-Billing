@@ -4422,15 +4422,18 @@ class WarehouseModel extends BaseModel {
     /**
      * Per-tab row counts for the Purchasing PO status tabs.
      */
-    public function getPurchasingTabCounts() {
+    public function getPurchasingTabCounts(bool $excludeCreatePo = false) {
         // Same visibility predicate as getPurchasingPoFiltered() — tab badges
         // must match the rows the Purchasing PO tables actually render
-        // (born MRP run-gate requisitions are hidden from both).
+        // (born MRP run-gate requisitions are hidden from both; Create-PO
+        // transactions are hidden when the caller asks — they belong to the
+        // Purchased Order page, while the Admin hub keeps seeing them).
         $sql = "SELECT status, COUNT(*) AS c FROM supplier_orders
                 WHERE `remove` = 0
                   AND (status NOT IN ('pending_sysadmin_approval', 'pending_qc_approval')
-                       AND (status <> 'pending_whse_approval' OR po_group_id IS NOT NULL))
-                GROUP BY status";
+                       AND (status <> 'pending_whse_approval' OR po_group_id IS NOT NULL))"
+                . ($excludeCreatePo ? "\n                  AND (source_ref IS NULL OR TRIM(source_ref) = '')" : '')
+                . "\n                GROUP BY status";
         $byStatus = [];
         $all = 0;
         foreach (self::getConnection()->query($sql)->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -4453,7 +4456,7 @@ class WarehouseModel extends BaseModel {
         ];
     }
 
-    public function getPurchasingPoFiltered($filters = []) {
+    public function getPurchasingPoFiltered($filters = [], bool $excludeCreatePo = false) {
         $where = ["so.`remove` = 0"];
         $params = [];
 
@@ -4464,6 +4467,14 @@ class WarehouseModel extends BaseModel {
         // belong to the MRP Approval pages and are hidden here.
         $where[] = "(so.status NOT IN ('pending_sysadmin_approval', 'pending_qc_approval')
                      AND (so.status <> 'pending_whse_approval' OR so.po_group_id IS NOT NULL))";
+
+        // Create-PO transactions (source_ref stamped by the Create PO modal)
+        // are listed on the Purchased Order page only — the warehouse MRP
+        // Request queue excludes them; the Admin Approvals hub does not
+        // (its callers leave $excludeCreatePo false).
+        if ($excludeCreatePo) {
+            $where[] = "(so.source_ref IS NULL OR TRIM(so.source_ref) = '')";
+        }
 
         // Exact status (dropdown) overrides the tab group.
         if (!empty($filters['status']) && $filters['status'] !== 'all') {
@@ -4515,6 +4526,43 @@ class WarehouseModel extends BaseModel {
                 ORDER BY so.date_created DESC, COALESCE(so.po_group_id, so.supplier_order_id) DESC, so.supplier_order_id ASC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * PO transaction lines for the Purchased Order (procurement) page: only
+     * rows born from the Create PO modal — source_ref carries the PRF # or
+     * the modal's MRP ref. MRP-Processed drafts (mrp_ref, no source_ref)
+     * and legacy manual-cart rows are excluded: they are not Create-PO
+     * transactions. Also fetches the source PRF's signed scan (null for
+     * MRP-sourced rows) for the attachment button, plus the creator's
+     * login for Process By.
+     */
+    public function getSourcedPoTransactions() {
+        $sql = "SELECT so.supplier_order_id, so.po_group_id, so.supplier_name,
+                       so.quantity, so.unit_cost, so.mrp_ref, so.source_ref,
+                       so.status, so.date_created,
+                       i.item_code, i.item_description,
+                       COALESCE(so.uom,
+                                (SELECT bi.uom FROM fg_bom_items bi
+                                 JOIN fg_boms b ON b.id = bi.bom_id AND b.status = 'active'
+                                 WHERE bi.item_id = so.item_id
+                                   AND bi.uom IS NOT NULL AND bi.uom <> ''
+                                 ORDER BY bi.id DESC LIMIT 1),
+                                i.item_uom) AS item_uom,
+                       u.username AS created_by_login,
+                       (SELECT pr.signed_file_path FROM purchase_requests pr
+                        WHERE pr.pr_number = so.source_ref AND pr.remove = 0
+                        ORDER BY pr.pr_id DESC LIMIT 1) AS source_signed_path
+                FROM supplier_orders so
+                JOIN items i ON so.item_id = i.item_id
+                JOIN users u ON so.created_by = u.user_id
+                WHERE so.`remove` = 0
+                  AND so.source_ref IS NOT NULL AND TRIM(so.source_ref) <> ''
+                ORDER BY so.date_created DESC,
+                         COALESCE(so.po_group_id, so.supplier_order_id) DESC,
+                         so.supplier_order_id ASC";
+        $stmt = self::getConnection()->query($sql);
         return $stmt->fetchAll();
     }
 
@@ -4826,10 +4874,10 @@ class WarehouseModel extends BaseModel {
             $insert = $conn->prepare(
                 "INSERT INTO supplier_orders
                     (supplier_name, item_id, quantity, uom, unit_cost, order_date, expected_date,
-                     remarks, po_ref, created_by, status, po_id, received_qty, received_date, po_group_id)
+                     remarks, po_ref, source_ref, created_by, status, po_id, received_qty, received_date, po_group_id)
                  VALUES
                     (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date,
-                     :remarks, :po_ref, :created_by, 'pending_whse_approval', NULL, 0, NULL, :po_group_id)"
+                     :remarks, :po_ref, :source_ref, :created_by, 'pending_whse_approval', NULL, 0, NULL, :po_group_id)"
             );
             foreach ($lines as $line) {
                 $uomStmt = $conn->prepare("SELECT item_uom FROM items WHERE item_id = ?");
@@ -4845,6 +4893,7 @@ class WarehouseModel extends BaseModel {
                     'expected_date' => $header['expected_date'] ?? null,
                     'remarks' => $header['remarks'] ?? null,
                     'po_ref' => $header['po_ref'] ?? null,
+                    'source_ref' => $header['source_ref'] ?? null,
                     'created_by' => $header['created_by'],
                     'po_group_id' => $groupId,
                 ]);

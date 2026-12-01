@@ -5,6 +5,7 @@ use App\Models\PurchaseRequestModel;
 use App\Models\ProcurementPrModel;
 use App\Models\GlAccountModel;
 use App\Models\SupplierModel;
+use App\Models\ItemImportModel;
 use App\Models\AuditModel;
 use App\Models\WarehouseModel;
 use App\Core\BaseModel;
@@ -34,17 +35,20 @@ class PrController {
             $statusFilter !== '' ? $statusFilter : null
         );
         $this->render('index', [
-            'page_title'   => 'Purchase Request',
+            'page_title'   => 'Purchase Request Form',
             'requests'     => $requests,
             'statusFilter' => $statusFilter,
             'seeAll'       => $seeAll,
             'canProcess'   => $this->isProcurementAllowed(),
+            'isAdmin'      => ($_SESSION['department'] ?? '') === 'admin',
             'suppliers'    => (new SupplierModel())->getAll(true),
             // Formal PRs for In Process rows — the printer opens printPr for them.
             'prsByPrf'     => (new ProcurementPrModel())->getByPrfIds(array_map(
                 fn($r) => (int) $r['pr_id'],
                 array_filter($requests, fn($r) => $r['status'] === 'in_process')
             )),
+            // Supplier-approval payload for the System Admin's ✓ modal.
+            'approvalData' => $this->buildApprovalData($requests),
             'dept'         => $_SESSION['department'] ?? '',
             'today'        => date('Y-m-d'),
         ]);
@@ -322,22 +326,55 @@ class PrController {
      *  submitted (awaiting requestor signatures), approved (create the PR),
      *  in_process (formal PR exists). */
     public function procurement() {
-        $role = $_SESSION['role'] ?? '';
-        $department = $_SESSION['department'] ?? '';
         if (!$this->isProcurementAllowed()) {
             $_SESSION['error'] = 'You do not have access to that feature.';
             header('Location: ' . \App\Helpers\RoleHelper::homeUrl());
             exit;
         }
-        $requests = $this->prModel->getRequests(null, ['pending', 'submitted', 'approved', 'in_process']);
-        $prModel = new ProcurementPrModel();
-        $prsByPrf = $prModel->getByPrfIds(array_map(function ($r) { return (int) $r['pr_id']; }, $requests));
         $this->render('procurement', [
-            'page_title'   => 'Purchase Requests — Procurement',
-            'requests'     => $requests,
-            'prsByPrf'     => $prsByPrf,
-            'suppliers'    => (new SupplierModel())->getAll(true),
+            'page_title'    => 'Purchased Order — Procurement',
+            // PO transaction log: rows born from the Create PO modal only
+            // (source_ref = PRF # / MRP ref). MRP-Processed drafts and the
+            // PRF request queue live elsewhere — quote & approve PRFs on
+            // the Purchase Request Form page.
+            'poRows'        => (new \App\Models\WarehouseModel())->getSourcedPoTransactions(),
+            'suppliers'     => (new SupplierModel())->getAll(true),
+            // Same roles the warehouse Purchasing PO create gate allows.
+            'canCreatePo'   => ($_SESSION['department'] ?? '') === 'warehouse'
+                && in_array(\App\Helpers\RoleHelper::currentRole(), ['whse_admin', 'whse_procurement'], true),
         ]);
+    }
+
+    /** Payload for the supplier-approval modal: per For Approval PRF, its
+     *  line items each carrying their quoted suppliers. Used by the
+     *  requestor list (the procurement queue now shows PO transactions). */
+    private function buildApprovalData(array $requests): array {
+        $approvalData = [];
+        foreach ($requests as $r) {
+            if ($r['status'] !== 'for_approval') {
+                continue;
+            }
+            $quotesByItem = [];
+            foreach ($this->prModel->getSuppliersForPr((int) $r['pr_id']) as $q) {
+                $quotesByItem[(int) $q['pri_id']][] = [
+                    'id'            => (int) $q['id'],
+                    'supplier_name' => $q['supplier_name'] ?? ('Supplier #' . $q['supplier_id']),
+                    'price'         => (float) $q['price'],
+                ];
+            }
+            $itemRows = [];
+            foreach ($this->prModel->getItems((int) $r['pr_id']) as $it) {
+                $itemRows[] = [
+                    'pri_id'    => (int) $it['pri_id'],
+                    'item_name' => $it['item_name'],
+                    'qty'       => $it['qty'],
+                    'uom'       => $it['uom'],
+                    'quotes'    => $quotesByItem[(int) $it['pri_id']] ?? [],
+                ];
+            }
+            $approvalData[(int) $r['pr_id']] = $itemRows;
+        }
+        return $approvalData;
     }
 
     /** Supplier & price entry (procurement): pending -> submitted. The quotes
@@ -438,17 +475,17 @@ class PrController {
 
         try {
             $this->prModel->replaceSuppliers($prId, $rows, (int) $_SESSION['user_id']);
-            if (!$this->prModel->markSubmitted($prId)) {
+            if (!$this->prModel->markForApproval($prId)) {
                 $_SESSION['error'] = 'This request is no longer pending.';
                 header('Location: ' . $back);
                 exit;
             }
             AuditModel::log($_SESSION['user_id'], 'UPDATE', 'pr',
-                'Added ' . count($rows) . ' supplier quote(s) across ' . count($quoted) . ' item(s) to ' . $pr['pr_number'] . ' and returned it to the requestor (pending -> submitted)',
+                'Added ' . count($rows) . ' supplier quote(s) across ' . count($quoted) . ' item(s) to ' . $pr['pr_number'] . ' and forwarded it to the System Admin (pending -> for_approval)',
                 ['status' => 'pending'],
-                ['status' => 'submitted', 'suppliers' => array_map(fn($r) => ['pri_id' => $r['pri_id'], 'supplier_id' => $r['supplier_id'], 'price' => $r['price']], $rows)],
+                ['status' => 'for_approval', 'suppliers' => array_map(fn($r) => ['pri_id' => $r['pri_id'], 'supplier_id' => $r['supplier_id'], 'price' => $r['price']], $rows)],
                 'purchase_request', $prId);
-            $_SESSION['success'] = $pr['pr_number'] . ' updated with ' . count($rows) . ' supplier quote(s) across ' . count($quoted) . ' item(s) — sent back to the requestor to print, sign and approve.';
+            $_SESSION['success'] = $pr['pr_number'] . ' quoted with ' . count($rows) . ' supplier quote(s) across ' . count($quoted) . ' item(s) — sent to the System Admin to approve the supplier(s).';
         } catch (\Throwable $e) {
             error_log('supplierSubmit error: ' . $e->getMessage());
             $_SESSION['error'] = 'Failed to save supplier quotes.';
@@ -457,117 +494,89 @@ class PrController {
         exit;
     }
 
-    /**
-     * Process (procurement): create the formal PR###### from the PRF and
-     * flip the PRF approved -> in_process in one action (merged the former
-     * createPr flow). Modal POST with prefilled line items.
-     */
-    public function process() {
-        if (!$this->isProcurementAllowed()) {
-            $_SESSION['error'] = 'You do not have access to that feature.';
+    /** System Admin picks the approved supplier for every line item:
+     *  for_approval -> submitted (back to the requestor to print/sign). */
+    public function approveSuppliers() {
+        if (($_SESSION['department'] ?? '') !== 'admin') {
+            $_SESSION['error'] = 'Only the System Admin can approve suppliers.';
             header('Location: ' . \App\Helpers\RoleHelper::homeUrl());
             exit;
         }
-        $back = (($_POST['back'] ?? 'queue') === 'list')
-            ? '?controller=pr'
-            : '?controller=pr&action=procurement';
+        $back = '?controller=pr&action=procurement';
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
             header('Location: ' . $back);
             exit;
         }
 
-        $prfId = (int) ($_POST['prf_id'] ?? 0);
-        $prf = $prfId > 0 ? $this->prModel->getById($prfId) : null;
-        if (!$prf) {
+        $prId = (int) ($_POST['prf_id'] ?? 0);
+        $pr = $prId > 0 ? $this->prModel->getById($prId) : null;
+        if (!$pr) {
             $_SESSION['error'] = 'Purchase request not found.';
             header('Location: ' . $back);
             exit;
         }
-        if ($prf['status'] === 'in_process') {
-            $_SESSION['error'] = 'This purchase request is already being processed.';
-            header('Location: ' . $back);
-            exit;
-        }
-        if ($prf['status'] !== 'approved') {
-            $_SESSION['error'] = 'Only approved purchase requests can be processed.';
+        if ($pr['status'] !== 'for_approval') {
+            $_SESSION['error'] = 'Only requests in For Approval status can be approved.';
             header('Location: ' . $back);
             exit;
         }
 
-        $prModel = new ProcurementPrModel();
-        if ($prModel->getByPrfIds([$prfId])) {
-            $_SESSION['error'] = 'A Purchase Requisition already exists for this PRF.';
+        // Existing quotes grouped by line item — the pick must cover every
+        // quoted item exactly once.
+        $quotesByItem = [];
+        foreach ($this->prModel->getSuppliersForPr($prId) as $q) {
+            $quotesByItem[(int) $q['pri_id']][] = (int) $q['id'];
+        }
+        if (!$quotesByItem) {
+            $_SESSION['error'] = 'This request has no supplier quotes to approve.';
             header('Location: ' . $back);
             exit;
         }
 
-        $sites = ProcurementPrModel::PO_SITES;
-        $poSite = $_POST['po_site'] ?? '001';
-        $shipTo = $_POST['ship_to'] ?? '001';
-        if (!isset($sites[$poSite]) || !isset($sites[$shipTo])) {
-            $_SESSION['error'] = 'Invalid PO Site / Ship To selection.';
-            header('Location: ' . $back);
-            exit;
-        }
-
-        $descs = (array) ($_POST['description'] ?? []);
-        $qtys  = (array) ($_POST['qty'] ?? []);
-        $units = (array) ($_POST['unit'] ?? []);
-        $accts = (array) ($_POST['account_charged'] ?? []);
-        $acdescs = (array) ($_POST['account_desc'] ?? []);
-        $dates = (array) ($_POST['date_required'] ?? []);
-        $codes = (array) ($_POST['item_code'] ?? []);
-        $items = [];
-        foreach ($descs as $i => $desc) {
-            if (trim((string) $desc) === '') {
-                continue;
+        $chosen = array_map('intval', array_filter((array) ($_POST['approved_quote_id'] ?? '')));
+        $chosenSet = array_flip($chosen);
+        $covered = [];
+        foreach ($quotesByItem as $priId => $quoteIds) {
+            $picked = 0;
+            foreach ($quoteIds as $qid) {
+                if (isset($chosenSet[$qid])) {
+                    $picked++;
+                }
             }
-            $qty = (float) str_replace(',', '', (string) ($qtys[$i] ?? 0));
-            if ($qty <= 0) {
-                continue;
+            if ($picked !== 1) {
+                $_SESSION['error'] = $picked === 0
+                    ? 'Select exactly one supplier for every requested item.'
+                    : 'Select only one supplier per requested item.';
+                header('Location: ' . $back);
+                exit;
             }
-            $items[] = [
-                'description'        => trim((string) $desc),
-                'qty'                => $qty,
-                'unit'               => trim((string) ($units[$i] ?? '')),
-                'account_charged'    => trim((string) ($accts[$i] ?? '')),
-                'account_description'=> trim((string) ($acdescs[$i] ?? '')),
-                'date_required'      => trim((string) ($dates[$i] ?? '')),
-                'item_code'          => trim((string) ($codes[$i] ?? '')),
-            ];
-        }
-        if (!$items) {
-            $_SESSION['error'] = 'Add at least one line item with a quantity.';
-            header('Location: ' . $back);
-            exit;
+            $covered[] = $priId;
         }
 
-        // PR number is always system generated — any posted value is ignored.
-        $prNumber = ProcurementPrModel::nextPrNumber();
-        $header = [
-            'pr_number'     => $prNumber,
-            'prf_id'        => $prfId,
-            'po_site_code'  => $poSite,
-            'ship_to_code'  => $shipTo,
-            'priority'      => $prf['priority'] === 'immediate' ? 'immediate' : 'standard',
-            'pr_date'       => $_POST['pr_date'] ?? date('Y-m-d'),
-            'department'    => $prf['department'],
-            'requisitioner' => $prf['prepared_by'],
-            'purpose'       => $prf['purpose'],
-            'created_by'    => (int) $_SESSION['user_id'],
-        ];
         try {
-            $newPrId = $prModel->createPr($header, $items);
-            $flipped = $this->prModel->markInProcess($prfId);
-            if (!$flipped) {
-                error_log('process: PR created but PRF status flip failed for prf #' . $prfId);
+            // One statement: chosen quotes flagged, the rest of this PR cleared.
+            $in = implode(', ', array_map('intval', $chosen));
+            $stmt = \App\Core\BaseModel::getConnection()->prepare(
+                "UPDATE purchase_request_suppliers
+                 SET is_approved = (id IN ({$in}))
+                 WHERE pr_id = :pr_id"
+            );
+            $stmt->execute(['pr_id' => $prId]);
+
+            if (!$this->prModel->markSubmitted($prId)) {
+                $_SESSION['error'] = 'This request is no longer awaiting supplier approval.';
+                header('Location: ' . $back);
+                exit;
             }
-            AuditModel::log($_SESSION['user_id'], 'CREATE', 'procurement_pr', 'Created Purchase Requisition ' . $header['pr_number'] . ' from PRF ' . $prf['pr_number'] . ' with ' . count($items) . ' line item(s)', null, ['pr_number' => $header['pr_number'], 'prf_number' => $prf['pr_number']], 'procurement_pr', $newPrId);
-            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'pr', 'Marked Purchase Request ' . $prf['pr_number'] . ' as In Process', ['status' => 'approved'], ['status' => 'in_process'], 'purchase_request', $prfId);
-            $_SESSION['success'] = 'Purchase Requisition ' . $header['pr_number'] . ' created from ' . $prf['pr_number'] . ' — the request is now In Process.';
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'pr',
+                'Approved supplier(s) for ' . $pr['pr_number'] . ' (' . count($chosen) . ' line item(s)) and returned it to the requestor (for_approval -> submitted)',
+                ['status' => 'for_approval'],
+                ['status' => 'submitted', 'approved_quote_ids' => $chosen],
+                'purchase_request', $prId);
+            $_SESSION['success'] = 'Supplier(s) approved for ' . $pr['pr_number'] . ' — the request now goes to the requestor to print, sign and approve.';
         } catch (\Throwable $e) {
-            error_log('PR process error: ' . $e->getMessage());
-            $_SESSION['error'] = 'Failed to process the purchase request.';
+            error_log('approveSuppliers error: ' . $e->getMessage());
+            $_SESSION['error'] = 'Failed to approve suppliers.';
         }
         header('Location: ' . $back);
         exit;
@@ -581,7 +590,216 @@ class PrController {
             || ($department === 'warehouse' && in_array($role, ['whse_procurement', 'whse_admin'], true));
     }
 
-    /** JSON: approved PRF + items to prefill the Create PR modal. */
+    /** JSON: fresh supplier details (TIN / address / payment terms) for the
+     *  Create PO modal — always reads the current Supplier Details values. */
+    public function supplierInfo() {
+        header('Content-Type: application/json');
+        if (!$this->isProcurementAllowed()) {
+            http_response_code(403);
+            echo json_encode(['error' => 'You do not have access to that feature.']);
+            exit;
+        }
+        $s = (new SupplierModel())->getById((int) ($_GET['id'] ?? 0));
+        if (!$s) {
+            http_response_code(404);
+            echo json_encode(['error' => 'Supplier not found.']);
+            exit;
+        }
+        echo json_encode([
+            'success' => true,
+            'tin'     => (string) ($s['tax_id_number'] ?? ''),
+            'address' => (string) ($s['address'] ?? ''),
+            'terms'   => (string) ($s['credit_term'] ?? ''),
+        ]);
+        exit;
+    }
+
+    /** JSON source browser for Create PO:
+     *  no id  → {sources:[…]}  (type=prf → submitted/approved PRFs;
+     *                           type=mrp → System-Admin-approved MRP runs)
+     *  with id → {items:[…]}   (PRF lines + their approved supplier/price;
+     *                           MRP run components + qty/price) */
+    public function poSourceData() {
+        header('Content-Type: application/json');
+        if (!$this->isProcurementAllowed()) {
+            http_response_code(403);
+            echo json_encode(['error' => 'You do not have access to that feature.']);
+            exit;
+        }
+        $type = trim($_GET['type'] ?? '');
+        if (!in_array($type, ['prf', 'mrp'], true)) {
+            http_response_code(400);
+            echo json_encode(['error' => 'Invalid source type.']);
+            exit;
+        }
+        $id = (int) ($_GET['id'] ?? 0);
+        $conn = BaseModel::getConnection();
+
+        if ($id <= 0) {
+            if ($type === 'prf') {
+                $rows = $conn->query(
+                    "SELECT pr.pr_id, pr.pr_number, pr.purpose, u.full_name
+                     FROM purchase_requests pr
+                     LEFT JOIN users u ON u.user_id = pr.created_by
+                     WHERE pr.remove = 0 AND pr.status IN ('submitted','approved')
+                       AND EXISTS (SELECT 1 FROM purchase_request_items pri
+                                   WHERE pri.pr_id = pr.pr_id
+                                     AND NOT EXISTS (SELECT 1 FROM supplier_orders so
+                                                     WHERE so.remove = 0
+                                                       AND so.status NOT IN ('cancelled','rejected')
+                                                       AND so.source_ref = pr.pr_number
+                                                       AND so.item_id = pri.item_id))
+                     ORDER BY pr.pr_id DESC"
+                )->fetchAll();
+                $sources = [];
+                foreach ($rows as $r) {
+                    $sources[] = [
+                        'id'    => (int) $r['pr_id'],
+                        'code'  => (string) $r['pr_number'],
+                        'label' => $r['pr_number'] . ' — ' . $r['purpose']
+                            . ($r['full_name'] ? ' · ' . $r['full_name'] : ''),
+                    ];
+                }
+            } else {
+                $rows = $conn->query(
+                    "SELECT run_id, mrp_ref, fg_code
+                     FROM mrp_runs
+                     WHERE approval_status = 'approved'
+                       AND EXISTS (SELECT 1 FROM mrp_run_items ri
+                                   JOIN items i ON i.item_id = ri.component_item_id AND i.remove = 0
+                                   WHERE ri.run_id = mrp_runs.run_id
+                                     AND NOT EXISTS (SELECT 1 FROM supplier_orders so
+                                                     WHERE so.remove = 0
+                                                       AND so.status NOT IN ('cancelled','rejected')
+                                                       AND so.item_id = ri.component_item_id
+                                                       AND (so.source_ref = mrp_runs.mrp_ref
+                                                            OR (so.mrp_run_id = mrp_runs.run_id AND so.status <> 'requested'))))
+                     ORDER BY run_id DESC"
+                )->fetchAll();
+                $sources = [];
+                foreach ($rows as $r) {
+                    $sources[] = [
+                        'id'    => (int) $r['run_id'],
+                        'code'  => (string) $r['mrp_ref'],
+                        'label' => $r['mrp_ref'] . ($r['fg_code'] ? ' — ' . $r['fg_code'] : ''),
+                    ];
+                }
+            }
+            echo json_encode(['success' => true, 'sources' => $sources]);
+            exit;
+        }
+
+        if ($type === 'prf') {
+            // PRF lines + the System-Admin-approved supplier/price per line.
+            $stmt = $conn->prepare(
+                "SELECT pri.pri_id, pri.item_id, pri.item_code, pri.item_name, pri.qty, pri.uom,
+                        (SELECT s2.supplier_id FROM purchase_request_suppliers ps
+                         JOIN suppliers s2 ON s2.supplier_id = ps.supplier_id
+                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
+                         ORDER BY ps.id DESC LIMIT 1) AS approved_supplier_id,
+                        (SELECT s2.supplier_name FROM purchase_request_suppliers ps
+                         JOIN suppliers s2 ON s2.supplier_id = ps.supplier_id
+                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
+                         ORDER BY ps.id DESC LIMIT 1) AS approved_supplier_name,
+                        (SELECT ps.price FROM purchase_request_suppliers ps
+                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
+                         ORDER BY ps.id DESC LIMIT 1) AS approved_price
+                 FROM purchase_request_items pri
+                 JOIN purchase_requests pr ON pr.pr_id = pri.pr_id AND pr.remove = 0
+                 WHERE pri.pr_id = :pr_id
+                   AND NOT EXISTS (SELECT 1 FROM supplier_orders so
+                                   WHERE so.remove = 0
+                                     AND so.status NOT IN ('cancelled','rejected')
+                                     AND so.source_ref = pr.pr_number
+                                     AND so.item_id = pri.item_id)
+                 ORDER BY pri.sort_order ASC, pri.pri_id ASC"
+            );
+            $stmt->execute(['pr_id' => $id]);
+            $items = [];
+            foreach ($stmt->fetchAll() as $r) {
+                $items[] = [
+                    'pri_id'      => (int) $r['pri_id'],
+                    'item_id'     => $r['item_id'] !== null ? (int) $r['item_id'] : null,
+                    'code'        => (string) ($r['item_code'] ?? ''),
+                    'name'        => (string) $r['item_name'],
+                    'qty'         => (float) $r['qty'],
+                    'uom'         => (string) ($r['uom'] ?? ''),
+                    'supplier_id' => $r['approved_supplier_id'] !== null ? (int) $r['approved_supplier_id'] : null,
+                    'supplier'    => (string) ($r['approved_supplier_name'] ?? ''),
+                    'price'       => $r['approved_price'] !== null ? (float) $r['approved_price'] : null,
+                    'selectable'  => $r['item_id'] !== null,
+                ];
+            }
+            // Hydrate TIN / address / terms of the approved suppliers so the
+            // modal header fills instantly (no follow-up fetch).
+            $detailIds = [];
+            foreach ($items as $it) {
+                if (!empty($it['supplier_id'])) {
+                    $detailIds[$it['supplier_id']] = true;
+                }
+            }
+            if ($detailIds) {
+                $in = implode(',', array_fill(0, count($detailIds), '?'));
+                $dq = $conn->prepare(
+                    "SELECT supplier_id, tax_id_number, address, credit_term
+                     FROM suppliers WHERE supplier_id IN ({$in})"
+                );
+                $dq->execute(array_keys($detailIds));
+                $detail = [];
+                foreach ($dq->fetchAll() as $d) {
+                    $detail[(int) $d['supplier_id']] = $d;
+                }
+                foreach ($items as &$it) {
+                    $d = !empty($it['supplier_id']) ? ($detail[$it['supplier_id']] ?? null) : null;
+                    $it['supplier_tax']    = $d['tax_id_number'] ?? '';
+                    $it['supplier_address'] = $d['address'] ?? '';
+                    $it['supplier_terms']  = $d['credit_term'] ?? '';
+                }
+                unset($it);
+            }
+        } else {
+            // MRP run components (System-Admin-approved run) — components
+            // already turned into PO lines (this modal via source_ref, or the
+            // MRP Request Process via the run's own line leaving 'requested')
+            // drop out of the list.
+            $stmt = $conn->prepare(
+                "SELECT ri.component_item_id AS item_id, i.item_code, i.item_description,
+                        i.item_uom, ri.total_reqt AS qty, i.item_amount AS price
+                 FROM mrp_run_items ri
+                 JOIN items i ON i.item_id = ri.component_item_id
+                 JOIN mrp_runs r ON r.run_id = ri.run_id
+                 WHERE ri.run_id = :run_id AND i.remove = 0
+                   AND NOT EXISTS (SELECT 1 FROM supplier_orders so
+                                   WHERE so.remove = 0
+                                     AND so.status NOT IN ('cancelled','rejected')
+                                     AND so.item_id = ri.component_item_id
+                                     AND (so.source_ref = r.mrp_ref
+                                          OR (so.mrp_run_id = ri.run_id AND so.status <> 'requested')))
+                 ORDER BY ri.id ASC"
+            );
+            $stmt->execute(['run_id' => $id]);
+            $items = [];
+            foreach ($stmt->fetchAll() as $r) {
+                $items[] = [
+                    'item_id'    => (int) $r['item_id'],
+                    'code'       => (string) $r['item_code'],
+                    'name'       => (string) $r['item_description'],
+                    'qty'        => (float) $r['qty'],
+                    'uom'        => (string) ($r['item_uom'] ?? ''),
+                    'supplier_id'=> null,
+                    'supplier'   => '',
+                    'price'      => $r['price'] !== null ? (float) $r['price'] : null,
+                    'selectable' => true,
+                ];
+            }
+        }
+        echo json_encode(['success' => true, 'items' => $items]);
+        exit;
+    }
+
+    /** JSON: PRF + line items (with default supplier/price prefill) for the
+     *  supplier & price modal; also carries the next formal PR number and
+     *  site list for reference. */
     public function prfData() {
         header('Content-Type: application/json');
         if (!$this->isProcurementAllowed()) {
@@ -596,9 +814,18 @@ class PrController {
             exit;
         }
         $prModel = new ProcurementPrModel();
+        $items = $this->prModel->getItems((int) $prf['pr_id']);
+        // Default supplier + current price per line (Process modal prefill).
+        $defaults = (new ItemImportModel())->getItemsDefaults(array_column($items, 'item_id'));
+        foreach ($items as &$it) {
+            $d = $defaults[(int) ($it['item_id'] ?? 0)] ?? null;
+            $it['default_supplier_id'] = $d['supplier_id'] ?? null;
+            $it['current_price'] = $d['item_amount'] ?? null;
+        }
+        unset($it);
         echo json_encode([
             'prf'       => $prf,
-            'items'     => $this->prModel->getItems((int) $prf['pr_id']),
+            'items'     => $items,
             'pr_number' => ProcurementPrModel::nextPrNumber(),
             'sites'     => ProcurementPrModel::PO_SITES,
         ]);

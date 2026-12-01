@@ -387,7 +387,7 @@ document.addEventListener('DOMContentLoaded', function() {
 <?php if ($canEditItem ?? false): ?>
 <!-- EDIT ITEM MODAL -->
 <div class="modal fade" id="editItemModal" tabindex="-1" aria-labelledby="editItemModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered modal-xl">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-fullscreen-sm-down modal-dialog-scrollable">
         <form class="modal-content" method="POST" action="?controller=<?= htmlspecialchars($itemsController ?? 'warehouse') ?>&action=itemUpdate&back_search=<?= urlencode($search ?? '') ?>&back_type=<?= urlencode($typeFilter ?? '') ?>&back_page=<?= (int)($page ?? 1) ?>">
             <input type="hidden" name="item_id" id="editItemId" value="">
             <input type="hidden" name="supplier_id" id="editItemSupplierId" value="">

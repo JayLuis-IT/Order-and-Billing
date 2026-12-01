@@ -139,7 +139,14 @@ $classLabel = $pr['classification'] === 'repeat_order' ? 'Repeat Order' : 'New';
                     <td class="c" rowspan="<?= $n ?>"><?= $fmt($it['uom']) ?></td>
                     <td rowspan="<?= $n ?>"><?= $fmt($it['preferred_supplier']) ?></td>
                     <?php endif; ?>
-                    <td><?= $q ? $fmt(($q['supplier_name'] ?? '') !== '' ? $q['supplier_name'] : ('Supplier #' . $q['supplier_id'])) : '' ?></td>
+                    <td><?php
+                        if ($q) {
+                            $qName = ($q['supplier_name'] ?? '') !== '' ? $q['supplier_name'] : ('Supplier #' . $q['supplier_id']);
+                            echo !empty($q['is_approved'])
+                                ? '<strong>' . $fmt($qName) . ' &#10003; Approved</strong>'
+                                : $fmt($qName);
+                        }
+                    ?></td>
                     <td class="r"><?= $q ? '&#8369;' . $fmt(number_format((float) $q['price'], 2)) : '' ?></td>
                 </tr>
                 <?php

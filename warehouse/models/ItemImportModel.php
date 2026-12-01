@@ -220,6 +220,42 @@ class ItemImportModel extends BaseModel {
         return $stmt->rowCount() > 0 ? (int)$itemId : null;
     }
 
+    /** Default supplier + current price for many items:
+     *  [item_id => ['supplier_id' => …, 'item_amount' => …]].
+     *  Supplier = items.supplier_id (the "Default" set in the item edit
+     *  modal), falling back to the supplier of the item's LATEST price row
+     *  so an item with no saved default still pairs its prefetched price
+     *  (item_amount follows the same fallback chain) with the right supplier.
+     *  Feeds the Process modal's supplier/price prefill. */
+    public function getItemsDefaults(array $itemIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $itemIds))));
+        if (!$ids) {
+            return [];
+        }
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = self::getConnection()->prepare(
+            "SELECT i.item_id, i.item_amount,
+                    COALESCE(
+                        i.supplier_id,
+                        (SELECT p.supplier_id FROM item_supplier_prices p
+                         WHERE p.item_id = i.item_id AND p.remove = 0
+                         ORDER BY p.effective_date DESC, p.id DESC LIMIT 1)
+                    ) AS supplier_id
+             FROM items i
+             WHERE i.item_id IN ({$in}) AND i.`remove` = 0"
+        );
+        $stmt->execute($ids);
+        $map = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $map[(int) $row['item_id']] = [
+                'supplier_id' => $row['supplier_id'] !== null ? (int) $row['supplier_id'] : null,
+                'item_amount' => $row['item_amount'] !== null ? (float) $row['item_amount'] : null,
+            ];
+        }
+        return $map;
+    }
+
     /** items.item_amount = the item's default (primary) supplier's latest
      *  active price row — the table's Price column and PO pricing follow the
      *  supplier set as Default in the item edit modal. When the default
