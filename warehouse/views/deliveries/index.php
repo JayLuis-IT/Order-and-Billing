@@ -258,6 +258,8 @@
             </div>
             <div class="modal-body">
                 <input type="text" id="drNumberInput" class="form-control" placeholder="Enter DR Number" autofocus>
+                <label class="form-label mt-3 mb-1">Pallets <small class="text-muted">(optional, Green Cross DRs)</small></label>
+                <input type="number" id="drPalletsInput" class="form-control" min="0" placeholder="e.g. 8">
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -304,9 +306,14 @@
                             </div>
                             <div class="mb-3">
                                 <label class="form-label">Purchase Order *</label>
-                                <select name="po_id" id="poSelect" class="form-select" required>
+                                <select name="po_id" id="poSelect" class="form-select d-none" required>
                                     <option value="">Select PO</option>
                                 </select>
+                                <div class="searchable-wrap" id="poSelectWrap">
+                                    <input type="text" class="form-control searchable-input" id="poSelectInput" placeholder="Type to search PO..." autocomplete="off">
+                                    <i class="bi bi-chevron-down searchable-arrow"></i>
+                                    <ul class="searchable-list" id="poSelectList"></ul>
+                                </div>
                             </div>
                             <div class="mb-3">
                                 <label class="form-label fw-bold">Available Items &amp; Lots *</label>
@@ -360,6 +367,7 @@
                     <div style="display: none;">
                         <input type="number" name="delivery_quantity" id="deliveryQty" class="form-control" min="1">
                     </div>
+                    <input type="hidden" name="is_over_shipment" id="isOverShipmentFlag" value="0">
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -380,6 +388,9 @@
             </div>
             <div class="modal-body">
                 <p class="text-muted mb-3">Please review the delivery details before saving.</p>
+                <div class="alert alert-warning" id="previewOverShipment" style="display:none;">
+                    <i class="bi bi-exclamation-triangle me-1"></i><strong>Over shipment:</strong> This delivery exceeds the remaining PO balance and will be recorded as an over shipment.
+                </div>
                 <table class="table table-bordered mb-0">
                     <tr><th style="width:40%">DR Number</th><td id="previewDR"></td></tr>
                     <tr><th>Plate No.</th><td id="previewPlate"></td></tr>
@@ -396,6 +407,42 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-lg me-1"></i>Cancel</button>
                 <button type="button" class="btn btn-primary" id="confirmDeliveryBtn"><i class="bi bi-check-lg me-1"></i>Confirm & Save</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Over-Shipment Confirm Modal -->
+<div class="modal fade" id="overShipmentConfirmModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-warning text-dark">
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle me-2"></i>PO Balance Will Be Exceeded</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-warning">
+                    <i class="bi bi-exclamation-circle me-1"></i>
+                    The requested quantity exceeds the remaining PO balance for the following item(s).
+                    Continuing will create the delivery receipt as an <strong>over shipment</strong>.
+                </div>
+                <table class="table table-sm table-bordered mb-0">
+                    <thead>
+                        <tr>
+                            <th>Item</th>
+                            <th class="text-end">Ordered</th>
+                            <th class="text-end">Delivered</th>
+                            <th class="text-end">Remaining</th>
+                            <th class="text-end">Requested</th>
+                            <th class="text-end">Excess</th>
+                        </tr>
+                    </thead>
+                    <tbody id="overShipmentItemsBody"></tbody>
+                </table>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-lg me-1"></i>Cancel</button>
+                <button type="button" class="btn btn-warning" id="overShipmentContinueBtn"><i class="bi bi-check-lg me-1"></i>Continue Anyway</button>
             </div>
         </div>
     </div>
@@ -685,18 +732,93 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
     var container = document.getElementById('availableItemsContainer');
     var poSelect = document.getElementById('poSelect');
     var saveBtn = document.querySelector('#createDeliveryModal form button[type="submit"]');
+
+    /* ---- Searchable Select (PO) ---- */
+    var poWrap = document.getElementById('poSelectWrap');
+    var poInput = document.getElementById('poSelectInput');
+    var poList = document.getElementById('poSelectList');
+
+    function rebuildPoList() {
+        if (!poList) return;
+        poList.innerHTML = '';
+        Array.from(poSelect.options).forEach(function(opt) {
+            var li = document.createElement('li');
+            li.textContent = opt.textContent;
+            li.dataset.value = opt.value;
+            if (opt.disabled) li.classList.add('disabled');
+            if (opt.value === poSelect.value) li.classList.add('active');
+            if (!opt.value) li.style.display = 'none';
+            poList.appendChild(li);
+        });
+    }
+    function syncPoInput() {
+        if (!poInput) return;
+        poInput.value = (poSelect.value && poSelect.options[poSelect.selectedIndex])
+            ? poSelect.options[poSelect.selectedIndex].textContent : '';
+    }
+
+    function initPoSearchable() {
+        if (!poWrap || !poInput || !poList) return;
+
+        rebuildPoList();
+        syncPoInput();
+
+        poInput.addEventListener('focus', function() {
+            rebuildPoList();
+            poList.classList.add('show');
+        });
+
+        poInput.addEventListener('input', function() {
+            var term = this.value.toLowerCase();
+            var found = false;
+            rebuildPoList();
+            poList.querySelectorAll('li').forEach(function(li) {
+                if (!li.dataset.value) { li.style.display = 'none'; return; }
+                var match = li.textContent.toLowerCase().indexOf(term) > -1;
+                li.style.display = match ? '' : 'none';
+                if (match) found = true;
+            });
+            poList.classList.add('show');
+            if (!found && term) {
+                poList.innerHTML = '<li class="no-results">No results found</li>';
+            }
+        });
+
+        poList.addEventListener('mousedown', function(e) {
+            var li = e.target.closest('li');
+            if (!li || li.classList.contains('no-results') || li.classList.contains('disabled')) return;
+            poSelect.value = li.dataset.value;
+            syncPoInput();
+            poList.classList.remove('show');
+            poSelect.dispatchEvent(new Event('change'));
+        });
+
+        poInput.addEventListener('blur', function() {
+            setTimeout(function() {
+                poList.classList.remove('show');
+                syncPoInput();
+            }, 150);
+        });
+
+        poWrap._rebuild = function() { rebuildPoList(); syncPoInput(); };
+    }
+
+    initPoSearchable();
+
     function loadAllPOs() {
         fetch('?controller=warehouse&action=getActivePOsForAssignment')
             .then(function(r) { return r.json(); })
             .then(function(pos) {
                 poSelect.innerHTML = '<option value="">Select PO</option>';
-                if (!pos || pos.length === 0) return;
-                pos.forEach(function(po) {
-                    var opt = document.createElement('option');
-                    opt.value = po.po_id;
-                    opt.textContent = (po.po_number || po.customer_po_number || 'PO #' + po.po_id) + ' \u2014 ' + po.customer_name;
-                    poSelect.appendChild(opt);
-                });
+                if (pos && pos.length) {
+                    pos.forEach(function(po) {
+                        var opt = document.createElement('option');
+                        opt.value = po.po_id;
+                        opt.textContent = (po.po_number || po.customer_po_number || 'PO #' + po.po_id) + ' \u2014 ' + po.customer_name;
+                        poSelect.appendChild(opt);
+                    });
+                }
+                if (poWrap && poWrap._rebuild) poWrap._rebuild();
             });
     }
 
@@ -747,9 +869,14 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
         items.forEach(function(item) {
             var selectedPoId = poSelect && poSelect.value ? String(poSelect.value) : '';
             var visibleLots = (item.lots || []).filter(function(lot) {
-                return !selectedPoId || lot.in_selected_po === 1 || (lot.po_id && String(lot.po_id) === selectedPoId);
+                return !selectedPoId || lot.in_selected_po === 1;
             });
             if (selectedPoId && visibleLots.length === 0) {
+                var emptyDiv = document.createElement('div');
+                emptyDiv.className = 'mb-3 border rounded p-2';
+                emptyDiv.innerHTML = '<div class="fw-bold text-primary mb-1"><i class="bi bi-box-seam me-1"></i>' + (item.item_code || '') + ' - ' + (item.item_description || '') + '</div>' +
+                    '<div class="text-muted small ms-3"><i class="bi bi-info-circle me-1"></i>No available stock in lots for this item yet.</div>';
+                container.appendChild(emptyDiv);
                 return;
             }
 
@@ -763,19 +890,18 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
                 var poDelivered = item.po_delivered || 0;
                 var pct = Math.min(100, (poDelivered / poQty) * 100);
                 var isComplete = poDelivered >= poQty;
-                var barClass = isComplete ? 'bg-success' : (pct > 0 ? 'bg-warning' : 'bg-danger');
-                var badgeClass = isComplete ? 'bg-success' : (pct > 0 ? 'bg-warning text-dark' : 'bg-secondary');
+                var isClosed = isComplete || item.po_manually_closed === 1;
+                var barClass = isClosed ? 'bg-success' : (pct > 0 ? 'bg-warning' : 'bg-danger');
+                var badgeClass = isClosed ? 'bg-success' : 'bg-primary';
+                var statusText = isClosed ? 'Closed' : 'Open';
                 var conv = item.po_uom_conversion || 0;
-                var qtyLabel, statusText;
+                var qtyLabel;
                 if (conv > 0) {
                     var deliveredCases = Math.floor(poDelivered / conv);
                     var orderedCases = Math.floor(poQty / conv);
-                    var remainingCases = orderedCases - deliveredCases;
                     qtyLabel = deliveredCases + ' / ' + orderedCases + ' CS';
-                    statusText = isComplete ? 'Complete' : (pct > 0 ? 'Partial (' + remainingCases + ' CS left)' : 'Pending');
                 } else {
                     qtyLabel = poDelivered.toLocaleString() + ' / ' + poQty.toLocaleString() + ' pcs';
-                    statusText = isComplete ? 'Complete' : (pct > 0 ? 'Partial (' + (poQty - poDelivered).toLocaleString() + ' left)' : 'Pending');
                 }
                 progressBarHtml = '<div class="d-flex align-items-center gap-2 mb-1 ms-3">' +
                     '<div class="progress flex-grow-1" style="height:8px;max-width:200px;">' +
@@ -929,24 +1055,22 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
         var poRemaining = item.po_quantity - (item.po_delivered || 0);
         if (poRemaining < 0) poRemaining = 0;
 
-        var existingHtml = w.innerHTML;
+        var existingHtml = w.innerHTML.replace(/<br><small class="text-warning fw-bold">.*?<\/small>$/, '').replace(/<small class="text-warning fw-bold">.*?<\/small>$/, '');
         var overShipWarn = '';
         if (qty > 0 && qty > poRemaining) {
             if (poConv > 0) {
-                overShipWarn = '<small class="text-danger fw-bold"><i class="bi bi-exclamation-circle"></i> Cannot exceed remaining balance of ' + Math.floor(poRemaining / poConv) + ' CS (' + poRemaining + ' pcs) for this PO item.</small>';
+                overShipWarn = '<small class="text-warning fw-bold"><i class="bi bi-exclamation-triangle"></i> Exceeds remaining balance of ' + Math.floor(poRemaining / poConv) + ' CS (' + poRemaining + ' pcs) for this PO item. Confirmation will be required on save.</small>';
             } else {
-                overShipWarn = '<small class="text-danger fw-bold"><i class="bi bi-exclamation-circle"></i> Cannot exceed remaining balance of ' + poRemaining + ' pcs for this PO item.</small>';
+                overShipWarn = '<small class="text-warning fw-bold"><i class="bi bi-exclamation-triangle"></i> Exceeds remaining balance of ' + poRemaining + ' pcs for this PO item. Confirmation will be required on save.</small>';
             }
-            qtyEl.classList.add('is-invalid');
+            qtyEl.classList.add('is-over-shipment');
+            qtyEl.classList.remove('is-invalid');
         } else {
+            qtyEl.classList.remove('is-over-shipment');
             qtyEl.classList.remove('is-invalid');
         }
 
-        if (overShipWarn) {
-            w.innerHTML = existingHtml ? existingHtml + '<br>' + overShipWarn : overShipWarn;
-        } else {
-            w.innerHTML = existingHtml.replace(/<br><small class="text-danger fw-bold">.*?<\/small>$/, '').replace(/<small class="text-danger fw-bold">.*?<\/small>$/, '');
-        }
+        w.innerHTML = overShipWarn ? (existingHtml ? existingHtml + '<br>' + overShipWarn : overShipWarn) : existingHtml;
 
         updateSubmitButton();
     }
@@ -1017,8 +1141,11 @@ function checkOverShipment(lotData, items) {
 document.getElementById('createDeliveryModal').addEventListener('hidden.bs.modal', function() {
     var form = this.querySelector('form');
     form.reset();
+    var poWrap = document.getElementById('poSelectWrap');
+    if (poWrap && poWrap._rebuild) poWrap._rebuild();
     document.getElementById('availableItemsContainer').innerHTML = '';
     document.getElementById('selectedLotIds').value = '';
+    document.getElementById('isOverShipmentFlag').value = '0';
     var saveBtn = form.querySelector('button[type="submit"]');
     saveBtn.disabled = false;
     deliveryFormConfirmed = false;
@@ -1093,82 +1220,123 @@ document.querySelector('#createDeliveryModal form').addEventListener('submit', f
 
     var overItems = checkOverShipment(lotData, allItemsData);
     if (overItems.length > 0) {
-        var msg = 'Delivery blocked. The following items exceed remaining PO balance:\n\n';
+        function fmtQty(qty, conv) {
+            if (conv > 0) {
+                return qty.toLocaleString() + ' pcs (' + Math.floor(qty / conv) + ' CS)';
+            }
+            return qty.toLocaleString() + ' pcs';
+        }
+        var overRows = '';
         overItems.forEach(function(item) {
             var conv = item.po_uom_conversion || 0;
-            if (conv > 0) {
-                msg += item.item_code + ': ' + item.attempted.toLocaleString() + ' pcs (' + Math.floor(item.attempted / conv) + ' CS) requested, ' + item.remaining.toLocaleString() + ' pcs (' + Math.floor(item.remaining / conv) + ' CS) remaining\n';
-            } else {
-                msg += item.item_code + ': ' + item.attempted.toLocaleString() + ' pcs requested, ' + item.remaining.toLocaleString() + ' pcs remaining\n';
-            }
+            overRows += '<tr>' +
+                '<td>' + (item.item_code || '') + (item.item_description ? ' - ' + item.item_description : '') + '</td>' +
+                '<td class="text-end">' + fmtQty(item.po_quantity, conv) + '</td>' +
+                '<td class="text-end">' + fmtQty(item.po_delivered, conv) + '</td>' +
+                '<td class="text-end">' + fmtQty(item.remaining, conv) + '</td>' +
+                '<td class="text-end fw-bold">' + fmtQty(item.attempted, conv) + '</td>' +
+                '<td class="text-end text-danger fw-bold">' + fmtQty(item.excess, conv) + '</td>' +
+                '</tr>';
         });
-        alert(msg);
+        document.getElementById('overShipmentItemsBody').innerHTML = overRows;
+        document.getElementById('isOverShipmentFlag').value = '0';
+        overShipmentProceedCallback = function() {
+            document.getElementById('isOverShipmentFlag').value = '1';
+            continueSubmission();
+        };
+        new bootstrap.Modal(document.getElementById('overShipmentConfirmModal')).show();
         return;
     }
 
-    var drNumber = document.getElementById('modalDrNumber').value.trim();
-    if (drNumber) {
-        fetch('?controller=warehouse&action=checkDRNumber&dr_number=' + encodeURIComponent(drNumber))
-            .then(function(r) { return r.json(); })
-            .then(function(data) {
-                if (data.exists) {
-                    alert('DR number "' + drNumber + '" already used. Try another DR number.');
-                    return;
-                }
-                showDeliveryPreview();
-            })
-            .catch(function() {
-                showDeliveryPreview();
-            });
-    } else {
-        showDeliveryPreview();
-    }
+    document.getElementById('isOverShipmentFlag').value = '0';
+    continueSubmission();
 
-    function showDeliveryPreview() {
-        var poOption = poSelect.options[poSelect.selectedIndex];
-        var poText = poOption && poOption.value ? poOption.textContent.trim() : 'Not assigned';
-        var deliveryDate = document.querySelector('#createDeliveryModal input[name="delivery_date"]').value;
-        var remarks = document.querySelector('#createDeliveryModal textarea[name="remarks"]').value.trim() || '-';
-
-        document.getElementById('previewDR').textContent = drNumber;
-        document.getElementById('previewPO').textContent = poText;
-        document.getElementById('previewDate').textContent = deliveryDate;
-        document.getElementById('previewRemarks').textContent = remarks;
-
-        var plateNo = document.querySelector('#createDeliveryModal input[name="plate_number"]').value.trim() || '-';
-        var vehicleType = document.querySelector('#createDeliveryModal select[name="vehicle_type"]').value || '-';
-        var logisticProvider = document.querySelector('#createDeliveryModal select[name="logistic_provider"]').value || '-';
-        document.getElementById('previewPlate').textContent = plateNo;
-        document.getElementById('previewVehicle').textContent = vehicleType;
-        document.getElementById('previewLogistic').textContent = logisticProvider;
-
-        var lotsHtml = '<table class="table table-sm table-bordered mb-0">';
-        lotsHtml += '<thead><tr><th>Item</th><th>Lot No.</th><th>Qty</th></tr></thead><tbody>';
-        var totalQty = 0;
-        for (var lotId in lotData) {
-            var d = lotData[lotId];
-            var lotLabel = 'Lot #' + lotId;
-            var chkEl = document.getElementById('availChk_' + lotId);
-            if (chkEl && chkEl.dataset.lotNumber) lotLabel = chkEl.dataset.lotNumber;
-            var itemName = 'Independent FG';
-            if (loadedItemMap[lotId]) itemName = loadedItemMap[lotId].item_code || loadedItemMap[lotId].item_description || 'Independent FG';
-            totalQty += d.qty;
-            lotsHtml += '<tr><td>' + itemName + '</td><td>' + lotLabel + '</td><td>' + d.qty + '</td></tr>';
+    function continueSubmission() {
+        var drNumber = document.getElementById('modalDrNumber').value.trim();
+        if (drNumber) {
+            fetch('?controller=warehouse&action=checkDRNumber&dr_number=' + encodeURIComponent(drNumber))
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (data.exists) {
+                        alert('DR number "' + drNumber + '" already used. Try another DR number.');
+                        return;
+                    }
+                    showDeliveryPreview();
+                })
+                .catch(function() {
+                    showDeliveryPreview();
+                });
+        } else {
+            showDeliveryPreview();
         }
-        lotsHtml += '</tbody></table>';
-        document.getElementById('previewLots').innerHTML = lotsHtml;
-        var firstLotId = Object.keys(lotData)[0];
-        var firstItemName = 'Independent FG';
-        if (firstLotId && loadedItemMap[firstLotId]) firstItemName = loadedItemMap[firstLotId].item_code || loadedItemMap[firstLotId].item_description || 'Independent FG';
-        document.getElementById('previewItem').textContent = firstItemName;
-        document.getElementById('previewQty').textContent = totalQty;
 
-        var previewModal = new bootstrap.Modal(document.getElementById('deliveryPreviewModal'));
-        previewModal.show();
+        function showDeliveryPreview() {
+            var poOption = poSelect.options[poSelect.selectedIndex];
+            var poText = poOption && poOption.value ? poOption.textContent.trim() : 'Not assigned';
+            var deliveryDate = document.querySelector('#createDeliveryModal input[name="delivery_date"]').value;
+            var remarks = document.querySelector('#createDeliveryModal textarea[name="remarks"]').value.trim() || '-';
+
+            document.getElementById('previewDR').textContent = drNumber;
+            document.getElementById('previewPO').textContent = poText;
+            document.getElementById('previewDate').textContent = deliveryDate;
+            document.getElementById('previewRemarks').textContent = remarks;
+
+            var plateNo = document.querySelector('#createDeliveryModal input[name="plate_number"]').value.trim() || '-';
+            var vehicleType = document.querySelector('#createDeliveryModal select[name="vehicle_type"]').value || '-';
+            var logisticProvider = document.querySelector('#createDeliveryModal select[name="logistic_provider"]').value || '-';
+            document.getElementById('previewPlate').textContent = plateNo;
+            document.getElementById('previewVehicle').textContent = vehicleType;
+            document.getElementById('previewLogistic').textContent = logisticProvider;
+
+            var isOver = document.getElementById('isOverShipmentFlag').value === '1';
+            var overBanner = document.getElementById('previewOverShipment');
+            if (overBanner) {
+                overBanner.style.display = isOver ? '' : 'none';
+            }
+
+            var lotsHtml = '<table class="table table-sm table-bordered mb-0">';
+            lotsHtml += '<thead><tr><th>Item</th><th>Lot No.</th><th>Qty</th></tr></thead><tbody>';
+            var totalQty = 0;
+            for (var lotId in lotData) {
+                var d = lotData[lotId];
+                var lotLabel = 'Lot #' + lotId;
+                var chkEl = document.getElementById('availChk_' + lotId);
+                if (chkEl && chkEl.dataset.lotNumber) lotLabel = chkEl.dataset.lotNumber;
+                var itemName = 'Independent FG';
+                if (loadedItemMap[lotId]) itemName = loadedItemMap[lotId].item_code || loadedItemMap[lotId].item_description || 'Independent FG';
+                totalQty += d.qty;
+                lotsHtml += '<tr><td>' + itemName + '</td><td>' + lotLabel + '</td><td>' + d.qty + '</td></tr>';
+            }
+            lotsHtml += '</tbody></table>';
+            document.getElementById('previewLots').innerHTML = lotsHtml;
+            var firstLotId = Object.keys(lotData)[0];
+            var firstItemName = 'Independent FG';
+            if (firstLotId && loadedItemMap[firstLotId]) firstItemName = loadedItemMap[firstLotId].item_code || loadedItemMap[firstLotId].item_description || 'Independent FG';
+            document.getElementById('previewItem').textContent = firstItemName;
+            document.getElementById('previewQty').textContent = totalQty;
+
+            var previewModal = new bootstrap.Modal(document.getElementById('deliveryPreviewModal'));
+            previewModal.show();
+        }
     }
 });
 
 var deliveryFormConfirmed = false;
+var overShipmentProceedCallback = null;
+
+document.getElementById('overShipmentContinueBtn').addEventListener('click', function() {
+    var overModal = bootstrap.Modal.getInstance(document.getElementById('overShipmentConfirmModal'));
+    if (overModal) overModal.hide();
+    if (typeof overShipmentProceedCallback === 'function') {
+        var cb = overShipmentProceedCallback;
+        overShipmentProceedCallback = null;
+        cb();
+    }
+});
+
+document.getElementById('overShipmentConfirmModal').addEventListener('hidden.bs.modal', function() {
+    overShipmentProceedCallback = null;
+});
 
 document.getElementById('confirmDeliveryBtn').addEventListener('click', function() {
     var previewModal = bootstrap.Modal.getInstance(document.getElementById('deliveryPreviewModal'));
@@ -1182,6 +1350,7 @@ var drState = { drNumber: '' };
 
 document.getElementById('printDRBtn').addEventListener('click', function() {
     document.getElementById('drNumberInput').value = '';
+    document.getElementById('drPalletsInput').value = '';
     drInputModal = new bootstrap.Modal(document.getElementById('drInputModal'));
     drInputModal.show();
 });
@@ -1221,7 +1390,9 @@ document.getElementById('drConfirmYesBtn').addEventListener('click', function() 
         .then(function(response) { return response.json(); })
         .then(function(data) {
             if (data.exists && data.po_ids && data.po_ids.length > 0) {
-                window.location.href = '?controller=warehouse&action=printDRPreview&dr_number=' + encodeURIComponent(drNumber) + '&po_id=' + data.po_ids[0];
+                var palletsVal = document.getElementById('drPalletsInput').value.trim();
+                var palletsQS = (palletsVal !== '' && /^\d+$/.test(palletsVal)) ? '&pallets=' + encodeURIComponent(palletsVal) : '';
+                window.location.href = '?controller=warehouse&action=printDRPreview&dr_number=' + encodeURIComponent(drNumber) + '&po_id=' + data.po_ids[0] + palletsQS;
             } else {
                 alert('Error: DR number "' + drNumber + '" not found. Please check the DR number and try again.');
             }

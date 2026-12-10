@@ -499,6 +499,29 @@ class FinanceController {
         exit;
     }
 
+    private function resolveLinePrice($poiId, &$poiCache, &$plCache) {
+        if (empty($poiId)) {
+            return null;
+        }
+        if (!array_key_exists($poiId, $poiCache)) {
+            $poiCache[$poiId] = $this->financeModel->getDeliveryPoiItem($poiId);
+        }
+        $poiItem = $poiCache[$poiId];
+        if (!$poiItem) {
+            return null;
+        }
+        $itemId = $poiItem['item_id'] ?? null;
+        if (!empty($itemId)) {
+            if (!array_key_exists($itemId, $plCache)) {
+                $plCache[$itemId] = $this->priceListModel->getByItemId($itemId);
+            }
+            if (!empty($plCache[$itemId])) {
+                return floatval($plCache[$itemId]['price_per_piece'] ?? 0);
+            }
+        }
+        return isset($poiItem['unit_price']) ? floatval($poiItem['unit_price']) : null;
+    }
+
     public function printSalesInvoice() {
         $id = $_GET['id'] ?? null;
         $delivery = $this->financeModel->getDeliveryById($id);
@@ -526,10 +549,15 @@ class FinanceController {
         $grandTotalQty = 0;
         $grandTotalAmount = 0;
         $vatType = $priceList['vat_type'] ?? 'non_vat';
+        $poiCache = [];
+        $plCache = [];
 
         foreach ($groupedLotItems as $li) {
             $liQty = $li['qty'];
-            $itemPrice = $priceList['price_per_piece'] ?? 0;
+            $itemPrice = $this->resolveLinePrice($li['poi_id'] ?? null, $poiCache, $plCache);
+            if ($itemPrice === null) {
+                $itemPrice = $priceList['price_per_piece'] ?? 0;
+            }
             $itemAmount = round($liQty * $itemPrice, 2);
             $conv = $li['actual_uom_conversion'] ?? $li['uom_conversion'] ?? null;
             $uom = $li['item_uom'] ?? '';
@@ -630,10 +658,15 @@ class FinanceController {
         $grandTotalQty = 0;
         $grandTotalAmount = 0;
         $vatType = $priceList['vat_type'] ?? 'non_vat';
+        $poiCache = [];
+        $plCache = [];
 
         foreach ($groupedLotItems as $li) {
             $liQty = $li['qty'];
-            $itemPrice = $priceList['price_per_piece'] ?? 0;
+            $itemPrice = $this->resolveLinePrice($li['poi_id'] ?? null, $poiCache, $plCache);
+            if ($itemPrice === null) {
+                $itemPrice = $priceList['price_per_piece'] ?? 0;
+            }
             $itemAmount = round($liQty * $itemPrice, 2);
             $conv = $li['actual_uom_conversion'] ?? $li['uom_conversion'] ?? null;
             $uom = $li['item_uom'] ?? '';

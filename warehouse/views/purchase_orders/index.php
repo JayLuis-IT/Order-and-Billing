@@ -44,6 +44,7 @@
                         <th class="sortable" data-sort="customer">Customer <i class="bi bi-chevron-expand"></i></th>
                         <th>Item</th>
                         <th>Delivery Progress</th>
+                        <th class="text-center">Status</th>
                         <th>Type</th>
                         <th class="sortable" data-sort="created_by">Created By <i class="bi bi-chevron-expand"></i></th>
                         <th class="sortable" data-sort="date">Date Created <i class="bi bi-chevron-expand"></i></th>
@@ -63,6 +64,7 @@
                         <td><?= htmlspecialchars($po['customer_name'] ?? '-') ?></td>
                         <td><small class="text-muted">-</small></td>
                         <td><small class="text-muted">-</small></td>
+                        <td class="text-center"><span class="badge bg-primary text-nowrap">Open</span></td>
                         <td>
                             <span class="badge bg-secondary">Normal</span>
                         </td>
@@ -78,8 +80,12 @@
                         $qty = $item['quantity'] ?? 0;
                         $itemDelivered = intval($item['delivered_quantity'] ?? 0);
                         $itemPercent = $qty > 0 ? min(100, round(($itemDelivered / $qty) * 100)) : 0;
-                        $statusLabel = $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $qty ? 'Fully Delivered' : 'Partial (' . ($qty - $itemDelivered) . ' left)');
-                        $statusClass = $itemDelivered >= $qty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary');
+                        $itemClosed = !empty($item['manually_closed']) || !empty($po['manually_closed']) || ($itemDelivered >= $qty && $qty > 0);
+                        $barPercent = $itemClosed ? 100 : $itemPercent;
+                        $progressTitle = 'Delivered ' . $itemDelivered . ' of ' . $qty . ' pcs';
+                        if (!$itemClosed && $itemDelivered > 0) {
+                            $progressTitle .= ' — Partial (' . ($qty - $itemDelivered) . ' left)';
+                        }
                     ?>
                     <tr>
                         <?php if ($idx === 0): ?>
@@ -87,18 +93,25 @@
                         <?= $po['customer_po_number'] ?>
                         </strong></td>
                         <td rowspan="<?= $itemCount ?>"><?= htmlspecialchars($po['customer_name'] ?? '-') ?></td>
+                        <?php
+                            $poClosed = !empty($po['manually_closed']) || count(array_filter($items, function($it) {
+                                return empty($it['manually_closed']) && !(intval($it['delivered_quantity'] ?? 0) >= intval($it['quantity'] ?? 0) && intval($it['quantity'] ?? 0) > 0);
+                            })) === 0;
+                            $poStatusLabel = $poClosed ? 'Closed' : 'Open';
+                            $poStatusClass = $poClosed ? 'bg-success' : 'bg-primary';
+                        ?>
                         <?php endif; ?>
                         <td><small><?= htmlspecialchars($item['item_description'] ?? '-') ?></small></td>
                         <td>
                             <div class="d-flex align-items-center flex-wrap gap-1" style="min-height: 20px;">
-                                <div class="progress flex-grow-1 me-2" style="height: 12px; width: 50px;">
-                                    <div class="progress-bar <?= $itemDelivered >= $qty ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $itemPercent ?>%"></div>
+                                <div class="progress flex-shrink-0" style="height: 10px; width: 130px;" title="<?= htmlspecialchars($progressTitle) ?>">
+                                    <div class="progress-bar <?= $itemClosed ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $barPercent ?>%"></div>
                                 </div>
-                                <small class="text-muted text-nowrap"><?= $itemDelivered ?>/<?= $qty ?> pcs</small>
-                                <span class="badge <?= $statusClass ?> text-nowrap"><?= $statusLabel ?></span>
+                                <small class="text-muted text-nowrap text-end flex-grow-1"><?= number_format($itemDelivered) ?>/<?= number_format($qty) ?> pcs</small>
                             </div>
                         </td>
                         <?php if ($idx === 0): ?>
+                        <td rowspan="<?= $itemCount ?>" class="text-center"><span class="badge <?= $poStatusClass ?> text-nowrap"><?= $poStatusLabel ?></span></td>
                         <td rowspan="<?= $itemCount ?>">
                             <span class="badge bg-secondary">Normal</span>
                         </td>
@@ -114,7 +127,7 @@
                     <?php endif; ?>
                     <?php endforeach; ?>
                     <?php if (empty($purchase_orders)): ?>
-                    <tr><td colspan="8" class="text-center text-muted py-4">No purchase orders found</td></tr>
+                    <tr><td colspan="9" class="text-center text-muted py-4">No purchase orders found</td></tr>
                     <?php endif; ?>
                 </tbody>
             </table>
@@ -335,6 +348,7 @@
                                 <th>Quantity</th>
                                 <th>Cases</th>
                                 <th>Progress</th>
+                                <th class="text-end">Remaining</th>
                             </tr>
                         </thead>
                         <tbody id="viewPOItems">
@@ -891,6 +905,7 @@ document.querySelectorAll('.view-po-btn').forEach(function(btn) {
                         if (conv && item.item_uom !== 'CS') {
                             casesHtml = Math.floor(qty / conv) + ' CS';
                         }
+                        const remaining = Math.max(0, qty - (item.delivered_quantity || 0));
                         const row = '<tr>' +
                             '<td>' + (item.item_code || '-') + '</td>' +
                             '<td>' + (item.item_description || '-') + '</td>' +
@@ -906,11 +921,12 @@ document.querySelectorAll('.view-po-btn').forEach(function(btn) {
                                     excessBadge +
                                 '</div>' +
                             '</td>' +
+                            '<td class="text-end">' + remaining.toLocaleString() + ' pcs</td>' +
                             '</tr>';
                         tbody.innerHTML += row;
                     });
                 } else {
-                    tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">No items found</td></tr>';
+                    tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">No items found</td></tr>';
                 }
 
                 var lotSelect = document.getElementById('lotTrackerItem');

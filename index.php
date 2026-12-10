@@ -2,24 +2,28 @@
 require_once __DIR__ . '/core/Config.php';
 \App\Core\Config::init();
 
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
+
 spl_autoload_register(function ($class) {
     $paths = [
-        'C:\xampp\htdocs\order-billing-system\core' => 'App\Core',
-        'C:\xampp\htdocs\order-billing-system\app\helpers' => 'App\Helpers',
-        'C:\xampp\htdocs\order-billing-system\admin\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\admin\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\auth\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\auth\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\warehouse\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\warehouse\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\production\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\production\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\finance\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\finance\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\qc\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\qc\models' => 'App\Models',
-        'C:\xampp\htdocs\order-billing-system\qa\controllers' => 'App\Controllers',
-        'C:\xampp\htdocs\order-billing-system\qa\models' => 'App\Models'
+        __DIR__ . '\core' => 'App\Core',
+        __DIR__ . '\app\helpers' => 'App\Helpers',
+        __DIR__ . '\admin\controllers' => 'App\Controllers',
+        __DIR__ . '\admin\models' => 'App\Models',
+        __DIR__ . '\auth\controllers' => 'App\Controllers',
+        __DIR__ . '\auth\models' => 'App\Models',
+        __DIR__ . '\warehouse\controllers' => 'App\Controllers',
+        __DIR__ . '\warehouse\models' => 'App\Models',
+        __DIR__ . '\production\controllers' => 'App\Controllers',
+        __DIR__ . '\production\models' => 'App\Models',
+        __DIR__ . '\finance\controllers' => 'App\Controllers',
+        __DIR__ . '\finance\models' => 'App\Models',
+        __DIR__ . '\qc\controllers' => 'App\Controllers',
+        __DIR__ . '\qc\models' => 'App\Models',
+        __DIR__ . '\qa\controllers' => 'App\Controllers',
+        __DIR__ . '\qa\models' => 'App\Models'
     ];
     
     foreach ($paths as $baseDir => $prefix) {

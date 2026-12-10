@@ -64,8 +64,9 @@
                                     $itemPercent = $qty > 0 ? min(100, round(($itemDelivered / $qty) * 100)) : 0;
                                     $remaining = max(0, $qty - $itemDelivered);
                                 ?>
+                                    <?php $itemClosed = !empty($po['manually_closed']) || !empty($item['manually_closed']) || ($itemDelivered >= $qty && $qty > 0); ?>
                                     <?= $idx > 0 ? '<hr class="my-1 border-secondary">' : '' ?>
-                                    <div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:10px"><div class="progress-bar <?= $itemDelivered >= $qty ? 'bg-success' : 'bg-warning' ?>" style="width:<?= $itemPercent ?>%"></div></div><small class="text-nowrap"><?= $itemDelivered ?>/<?= $qty ?> pcs</small><span class="badge <?= $itemDelivered >= $qty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary') ?> text-nowrap"><?= $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $qty ? 'Fully Delivered' : 'Partial (' . $remaining . ' left)') ?></span></div>
+                                    <div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:10px" title="Delivered <?= $itemDelivered ?> of <?= $qty ?> pcs<?= (!$itemClosed && $itemDelivered > 0) ? ' — Partial (' . $remaining . ' left)' : '' ?>"><div class="progress-bar <?= $itemClosed ? 'bg-success' : 'bg-warning' ?>" style="width:<?= $itemPercent ?>%"></div></div><small class="text-nowrap"><?= $itemDelivered ?>/<?= $qty ?> pcs</small><span class="badge <?= $itemClosed ? 'bg-success' : 'bg-primary' ?> text-nowrap"><?= $itemClosed ? 'Closed' : 'Open' ?></span></div>
                                 <?php endforeach; ?>
                             <?php else: ?>
                                 <small class="text-muted">-</small>
@@ -187,17 +188,33 @@
                                 <tr>
                                     <th>Item Code</th>
                                     <th>Description</th>
+                                    <th>UOM</th>
+                                    <th>Quantity</th>
+                                    <th>Progress</th>
+                                </tr>
+                            </thead>
+                            <tbody id="viewPOItems">
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="createPOModal">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-cart3 me-2"></i>Create Purchase Order</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <form method="POST" action="?controller=warehouse&action=createPO" id="createPOFormDash">
                 <div class="modal-body">
                     <div class="row">
-                                                $itemPercent = $itemQty > 0 ? min(100, round(($itemDelivered / $itemQty) * 100)) : 0;
-                                                $statusLabel = $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $itemQty ? 'Fully Delivered' : 'Partial (' . ($itemQty - $itemDelivered) . ' left)');
-                                                $statusClass = $itemDelivered >= $itemQty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary');
                         <div class="col-md-4 mb-3">
                             <label class="form-label">PO Number</label>
-                                                <div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:10px"><div class="progress-bar <?= $itemDelivered >= $itemQty ? 'bg-success' : 'bg-warning' ?>" style="width:<?= $itemPercent ?>%"></div></div><small class="text-nowrap"><?= $itemDelivered ?>/<?= $itemQty ?> pcs</small><span class="badge <?= $statusClass ?> text-nowrap"><?= $statusLabel ?></span></div>
                         <div class="col-md-4 mb-3">
                             <label class="form-label">PO Date</label>
                             <input type="date" name="customer_po_date" class="form-control" required>

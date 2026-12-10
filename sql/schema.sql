@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS purchase_order_items (
     quantity INT NOT NULL,
     produced_quantity INT DEFAULT 0 COMMENT 'Produced quantity per item',
     delivered_quantity INT DEFAULT 0 COMMENT 'Delivered quantity per item',
+    delivered_before_close INT DEFAULT NULL COMMENT 'Delivered quantity saved before manual close, restored on reopen',
     unit_price DECIMAL(15,2) NOT NULL,
     FOREIGN KEY (po_id) REFERENCES purchase_orders(po_id),
     FOREIGN KEY (item_id) REFERENCES items(item_id)
@@ -115,6 +116,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     delivery_date DATE NOT NULL,
     delivery_quantity INT DEFAULT 0,
     dr_number VARCHAR(50) NULL COMMENT 'Delivery Receipt number',
+    pallet_count INT(11) NULL COMMENT 'Pallet count (PTL CTTY) for Green Cross DR print',
     si_number VARCHAR(50) NULL,
     plate_number VARCHAR(50) NULL,
     vehicle_type VARCHAR(50) NULL,

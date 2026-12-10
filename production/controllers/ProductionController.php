@@ -99,6 +99,7 @@ class ProductionController {
                 $preparedByName = trim($_POST['prepared_by_name'] ?? '') ?: null;
                 $checkedByName = trim($_POST['checked_by_name'] ?? '') ?: null;
                 $receivedByName = trim($_POST['received_by_name'] ?? '') ?: null;
+                $savedLotGroups = [];
                 if (!is_array($shifts)) $shifts = [$shifts];
                 if (!is_array($rejectStatuses)) $rejectStatuses = [$rejectStatuses];
                 if (!is_array($stsRemarks)) $stsRemarks = [$stsRemarks];
@@ -139,6 +140,9 @@ class ProductionController {
                             ];
                             $this->warehouseModel->updateItemProducedQuantity($poi_id, $addedQty, $_SESSION['user_id'], $lot, $itemDesc, $autoStsRef, $extraStsData);
                             $this->saveItemConversionIfNeeded($poi_id, intval($pcsPerCases[$i] ?? 0));
+                            if ($lot && $lot !== '' && !empty($poi['item_id'])) {
+                                $savedLotGroups[] = ['item_id' => intval($poi['item_id']), 'lot_number' => $lot];
+                            }
                             $poLabel = $poi['customer_po_number'] ?? $poi['po_number'] ?? 'PO item #' . $poi_id;
                             $lotText = $lot ? ' for lot ' . $lot : '';
                             $lotQtyText = $lot ? ' (lot quantity ' . $previousLotQty . ' → ' . $newLotQty . ')' : '';
@@ -195,6 +199,9 @@ class ProductionController {
                             ];
                             $this->warehouseModel->updateItemProducedQuantity($poi_id, $addedQty, $_SESSION['user_id'], $lot, $itemDesc, $autoStsRef, $extraStsData);
                             $this->saveItemConversionIfNeeded($poi_id, intval($pcsPerCases[$i] ?? 0));
+                            if ($lot && $lot !== '' && !empty($poi['item_id'])) {
+                                $savedLotGroups[] = ['item_id' => intval($poi['item_id']), 'lot_number' => $lot];
+                            }
                             $poLabel = $poi['customer_po_number'] ?? $poi['po_number'] ?? 'PO item #' . $poi_id;
                             $lotText = $lot ? ' for lot ' . $lot : '';
                             $lotQtyText = $lot ? ' (lot quantity ' . $previousLotQty . ' → ' . $newLotQty . ')' : '';
@@ -219,6 +226,16 @@ class ProductionController {
                 NotificationHelper::create('production', 'Production Updated', 'A batch of production quantities has been updated [' . ($autoStsRef ?? 'batch') . ']', 'warehouse', '?controller=warehouse&action=purchaseOrders', $_SESSION['user_id']);
                 NotificationHelper::create('production', 'Production Updated', 'A batch of production quantities has been updated [' . ($autoStsRef ?? 'batch') . ']', 'admin', '?controller=admin&action=productionHistory', $_SESSION['user_id']);
                 NotificationHelper::qcInspectionNeeded('New production entries', '', $_SESSION['user_id']);
+
+                // Invariant guard: re-sync every touched lot group from production history
+                $savedGroups = [];
+                foreach ($savedLotGroups ?? [] as $g) {
+                    $k = $g['item_id'] . '|' . $g['lot_number'];
+                    if (!isset($savedGroups[$k])) $savedGroups[$k] = $g;
+                }
+                foreach ($savedGroups as $g) {
+                    $this->warehouseModel->reconcileLotGroup($g['item_id'], $g['lot_number'], $conn);
+                }
 
                 $conn->commit();
                 $_SESSION['success'] = 'Production quantity updated successfully';
@@ -368,8 +385,9 @@ class ProductionController {
                     $autoStsRef = 'STS-' . str_pad($nextNum, 4, '0', STR_PAD_LEFT);
                     $nextNum++;
 
-                    $existingLot = $this->warehouseModel->getLotByItemAndLotNumber($item_id, $lotNumber);
-                    $previousLotQty = $existingLot ? intval($existingLot['quantity_produced']) : 0;
+                    $lotQtyStmt = $conn->prepare("SELECT COALESCE(SUM(added_quantity), 0) as total_qty FROM production_history WHERE item_id = :item_id AND lot_number = :lot_number AND is_removed = 0");
+                    $lotQtyStmt->execute(['item_id' => $item_id, 'lot_number' => $lotNumber]);
+                    $previousLotQty = intval($lotQtyStmt->fetchColumn());
 
                     $pcsVal = intval($pcsPerCases[$i] ?? 0);
                     if ($pcsVal <= 0) {
@@ -417,6 +435,7 @@ class ProductionController {
                                 'new_quantity' => $newLotQty,
                             ]);
                         $savedHistoryIds[] = intval($conn->lastInsertId());
+                        $savedLotGroups[] = ['item_id' => intval($item_id), 'lot_number' => $lotNumber];
                     } catch (\Exception $e) {
                         error_log('FG Input production_history INSERT error: ' . $e->getMessage() . ' | Query params: lot_number=' . $lotNumber . ', item_desc=' . ($item['item_description'] ?? 'null') . ', sts_ref=' . $autoStsRef . ', user_id=' . $_SESSION['user_id'] . ', added_qty=' . $qty);
                         throw $e;

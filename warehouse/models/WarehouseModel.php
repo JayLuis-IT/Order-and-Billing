@@ -112,12 +112,19 @@ class WarehouseModel extends BaseModel {
     }
 
     public function getPurchaseOrders() {
-        $sql = "SELECT po.*, c.customer_name, u.full_name as requested_by_name 
-                FROM purchase_orders po 
-                LEFT JOIN customers c ON po.customer_id = c.customer_id 
-                LEFT JOIN users u ON po.requested_by = u.user_id 
+        $sql = "SELECT po.*, c.customer_name, u.full_name as requested_by_name
+                FROM purchase_orders po
+                LEFT JOIN customers c ON po.customer_id = c.customer_id
+                LEFT JOIN users u ON po.requested_by = u.user_id
                 WHERE po.`remove` = 0
-                ORDER BY po.last_update DESC";
+                ORDER BY CASE
+                        WHEN po.manually_closed = 1
+                            OR (SELECT COALESCE(SUM(poiS.delivered_quantity), 0) FROM purchase_order_items poiS WHERE poiS.po_id = po.po_id) >= (SELECT COALESCE(SUM(poiQ.quantity), 0) FROM purchase_order_items poiQ WHERE poiQ.po_id = po.po_id)
+                            OR NOT EXISTS (SELECT 1 FROM purchase_order_items cci WHERE cci.po_id = po.po_id AND cci.manually_closed = 0 AND cci.delivered_quantity < cci.quantity) THEN 2
+                        WHEN (SELECT COALESCE(SUM(poiD.delivered_quantity), 0) FROM purchase_order_items poiD WHERE poiD.po_id = po.po_id) > 0 THEN 0
+                        ELSE 1
+                    END ASC,
+                    po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute();
         return $stmt->fetchAll();
@@ -433,39 +440,129 @@ class WarehouseModel extends BaseModel {
 
     public function deleteProductionHistory($historyId) {
         $conn = self::getConnection();
-        $stmt = $conn->prepare("SELECT poi_id, po_id, added_quantity, lot_number FROM production_history WHERE history_id = :history_id");
+        $stmt = $conn->prepare("SELECT poi_id, po_id, added_quantity, lot_number, item_id FROM production_history WHERE history_id = :history_id");
         $stmt->execute(['history_id' => $historyId]);
         $history = $stmt->fetch();
         if (!$history) return false;
 
         $conn->beginTransaction();
         try {
-            if (!empty($history['poi_id']) && !empty($history['lot_number'])) {
-                $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
-                    WHERE poi_id = :poi_id AND lot_number = :lot_number AND `is_removed` = 0")
-                    ->execute([
-                        'removed_qty' => $history['added_quantity'],
-                        'poi_id' => $history['poi_id'],
-                        'lot_number' => $history['lot_number']
-                    ]);
-
-                $conn->prepare("UPDATE production_lots SET `is_removed` = 1
-                    WHERE poi_id = :poi_id AND lot_number = :lot_number AND quantity_produced <= 0 AND `is_removed` = 0")
-                    ->execute([
-                        'poi_id' => $history['poi_id'],
-                        'lot_number' => $history['lot_number']
-                    ]);
+            // 1. Revoke stock: strip the added quantity from Stock on Hand / inventory
+            if (!empty($history['lot_number'])) {
+                if (!empty($history['poi_id'])) {
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
+                        WHERE poi_id = :poi_id AND lot_number = :lot_number AND `is_removed` = 0")
+                        ->execute([
+                            'removed_qty' => $history['added_quantity'],
+                            'poi_id' => $history['poi_id'],
+                            'lot_number' => $history['lot_number']
+                        ]);
+                } elseif (!empty($history['item_id'])) {
+                    // Independent FG lot: revoke by item + lot
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
+                        WHERE item_id = :item_id AND lot_number = :lot_number AND `is_removed` = 0")
+                        ->execute([
+                            'removed_qty' => $history['added_quantity'],
+                            'item_id' => $history['item_id'],
+                            'lot_number' => $history['lot_number']
+                        ]);
+                }
             }
 
+            // 2. Purge lot tracking: empty lot rows vanish completely when unreferenced
+            if (!empty($history['lot_number'])) {
+                $purgeCondition = "`is_removed` = 0 AND quantity_produced <= 0 AND lot_number = :lot_number";
+                $purgeParams = ['lot_number' => $history['lot_number']];
+                if (!empty($history['poi_id'])) {
+                    $purgeCondition .= " AND poi_id = :poi_id";
+                    $purgeParams['poi_id'] = $history['poi_id'];
+                }
+                $purgeGet = $conn->prepare("SELECT lot_id FROM production_lots WHERE $purgeCondition");
+                $purgeGet->execute($purgeParams);
+                foreach ($purgeGet->fetchAll() as $lotRow) {
+                    // Only soft-remove if deliveries or backloads still reference the lot
+                    $refCheck = $conn->prepare("SELECT
+                        (SELECT COUNT(*) FROM deliveries WHERE lot_id = :lot_id1 AND `remove` = 0) +
+                        (SELECT COUNT(*) FROM backloads WHERE lot_id = :lot_id2 AND `remove` = 0) as refs");
+                    $refCheck->execute(['lot_id1' => $lotRow['lot_id'], 'lot_id2' => $lotRow['lot_id']]);
+                    if ((int)$refCheck->fetchColumn() === 0) {
+                        $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
+                            ->execute(['lot_id' => $lotRow['lot_id']]);
+                    } else {
+                        $conn->prepare("UPDATE production_lots SET `is_removed` = 1 WHERE lot_id = :lot_id")
+                            ->execute(['lot_id' => $lotRow['lot_id']]);
+                    }
+                }
+            }
+
+            // 2b. Orphan purge: remove leftover lot rows of this lot that no active
+            //     production history entry backs anymore (e.g. residue from edits/tests)
+            if (!empty($history['lot_number'])) {
+                $scopeItem = null;
+                if (!empty($history['poi_id'])) {
+                    $scopeItem = self::getConnection()->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id");
+                    $scopeItem->execute(['poi_id' => $history['poi_id']]);
+                    $scopeItem = $scopeItem->fetchColumn() ?: ($history['item_id'] ?: null);
+                } else {
+                    $scopeItem = $history['item_id'] ?: null;
+                }
+                if ($scopeItem) {
+                    $orphanGet = $conn->prepare("SELECT pl.lot_id, pl.quantity_produced FROM production_lots pl
+                        WHERE pl.lot_number = :lot_number AND pl.`is_removed` = 0
+                          AND (pl.item_id = :item_id OR pl.poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
+                    $orphanGet->execute(['lot_number' => $history['lot_number'], 'item_id' => $scopeItem, 'item_id2' => $scopeItem]);
+                    foreach ($orphanGet->fetchAll() as $orphan) {
+                        $histCheck = $conn->prepare("SELECT COUNT(*) FROM production_history ph
+                            WHERE ph.`is_removed` = 0 AND ph.lot_number = :lot_number
+                              AND (ph.item_id = :item_id OR ph.poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
+                        $histCheck->execute(['lot_number' => $history['lot_number'], 'item_id' => $scopeItem, 'item_id2' => $scopeItem]);
+                        if ((int)$histCheck->fetchColumn() === 0) {
+                            $refCheck = $conn->prepare("SELECT
+                                (SELECT COUNT(*) FROM deliveries WHERE lot_id = :lot_id1 AND `remove` = 0) +
+                                (SELECT COUNT(*) FROM backloads WHERE lot_id = :lot_id2 AND `remove` = 0) as refs");
+                            $refCheck->execute(['lot_id1' => $orphan['lot_id'], 'lot_id2' => $orphan['lot_id']]);
+                            if ((int)$refCheck->fetchColumn() === 0) {
+                                $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
+                                    ->execute(['lot_id' => $orphan['lot_id']]);
+                            } else {
+                                $conn->prepare("UPDATE production_lots SET `is_removed` = 1, quantity_produced = 0 WHERE lot_id = :lot_id")
+                                    ->execute(['lot_id' => $orphan['lot_id']]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Cascade produced counts on PO item and PO
             if (!empty($history['poi_id'])) {
                 $this->recalculateProducedQuantity($history['poi_id'], $conn);
+            } elseif (!empty($history['item_id'])) {
+                // Recalculate produced_quantity for any PO items that carried this lot's stock
+                $fixStmt = $conn->prepare("UPDATE purchase_order_items poi
+                    SET produced_quantity = (
+                        SELECT COALESCE(SUM(pl.quantity_produced), 0) FROM production_lots pl
+                        WHERE pl.poi_id = poi.poi_id AND pl.`is_removed` = 0
+                    )
+                    WHERE poi.item_id = :item_id AND poi.`produced_quantity` > 0");
+                $fixStmt->execute(['item_id' => $history['item_id']]);
+                $fixStmt = $conn->prepare("UPDATE purchase_orders po
+                    SET produced_quantity = (SELECT COALESCE(SUM(produced_quantity), 0) FROM purchase_order_items WHERE po_id = po.po_id)
+                    WHERE po.po_id IN (SELECT DISTINCT po_id FROM purchase_order_items WHERE item_id = :item_id)");
+                $fixStmt->execute(['item_id' => $history['item_id']]);
             }
 
+            // 4. Remove related records so no residual trace remains
             $conn->prepare("DELETE FROM production_reports WHERE history_id = :history_id")
                 ->execute(['history_id' => $historyId]);
 
+            // 5. Hard delete the production history record itself
             $conn->prepare("DELETE FROM production_history WHERE history_id = :history_id")
                 ->execute(['history_id' => $historyId]);
+
+            // 6. Final guard: re-sync the lot group so quantities can never drift
+            if (!empty($history['item_id']) && !empty($history['lot_number'])) {
+                $this->reconcileLotGroup($history['item_id'], $history['lot_number'], $conn);
+            }
 
             $conn->commit();
             return true;
@@ -597,31 +694,24 @@ class WarehouseModel extends BaseModel {
         $rows = $stmt->fetchAll();
 
         $transferredLots = self::getConnection()->query("
-            SELECT pl.po_id as target_po_id, pl.poi_id, pl.lot_number, i.item_description, SUM(pl.quantity_produced) as transfer_qty, po.customer_po_number as source_po_number
+            SELECT pl.item_id, pl.po_id as target_po_id, pl.poi_id, pl.lot_number, i.item_description, SUM(pl.quantity_produced) as transfer_qty, po.customer_po_number as source_po_number
             FROM production_lots pl
             LEFT JOIN purchase_order_items poi ON pl.poi_id = poi.poi_id
             LEFT JOIN items i ON poi.item_id = i.item_id
             LEFT JOIN purchase_orders po ON pl.transferred_from_po_id = po.po_id
             WHERE pl.transferred_from_po_id IS NOT NULL AND pl.is_removed = 0
-            GROUP BY pl.po_id, pl.poi_id, pl.lot_number, i.item_description, po.customer_po_number
+            GROUP BY pl.item_id, pl.po_id, pl.poi_id, pl.lot_number, i.item_description, po.customer_po_number
         ")->fetchAll(\PDO::FETCH_ASSOC);
         $transferredMap = [];
-        $poiTransferredTotals = [];
         foreach ($transferredLots as $tl) {
-            $key = $tl['target_po_id'] . '|' . $tl['lot_number'] . '|' . ($tl['item_description'] ?? '');
+            $key = ($tl['item_id'] ?? 0) . '|' . $tl['lot_number'];
             $transferredMap[$key] = ['qty' => (int)$tl['transfer_qty'], 'source' => $tl['source_po_number'] ?? ''];
-            $poiKey = $tl['target_po_id'] . '|' . $tl['poi_id'];
-            $poiTransferredTotals[$poiKey] = ($poiTransferredTotals[$poiKey] ?? 0) + (int)$tl['transfer_qty'];
         }
 
         $lotItemTotals = [];
-        $poiTotals = [];
         foreach ($rows as &$row) {
             $lot = $row['lot_number'] ?? '';
-            $item = $row['item_description'] ?? '';
-            $poId = $row['po_id'];
-            $lotItemKey = $poId . '|' . $lot . '|' . $item;
-            $pid = $row['poi_id'];
+            $lotItemKey = ($row['item_id'] ?? 0) . '|' . $lot;
 
             if (!isset($lotItemTotals[$lotItemKey])) {
                 if (isset($transferredMap[$lotItemKey]) && !empty($transferredMap[$lotItemKey]['qty'])) {
@@ -635,13 +725,6 @@ class WarehouseModel extends BaseModel {
             $row['computed_prev_lot_qty'] = $lotItemTotals[$lotItemKey];
             $lotItemTotals[$lotItemKey] += $row['added_quantity'];
             $row['computed_new_lot_qty'] = $lotItemTotals[$lotItemKey];
-
-            if (!isset($poiTotals[$pid])) {
-                $poiKey = $poId . '|' . $pid;
-                $poiTotals[$pid] = $poiTransferredTotals[$poiKey] ?? 0;
-            }
-            $poiTotals[$pid] += $row['added_quantity'];
-            $row['computed_po_qty'] = $poiTotals[$pid];
         }
         unset($row);
 
@@ -655,7 +738,7 @@ class WarehouseModel extends BaseModel {
     }
 
     public function getProductionHistoryById($historyId) {
-        $stmt = self::getConnection()->prepare("SELECT history_id, po_id, poi_id, lot_number, added_quantity, previous_quantity, new_quantity, old_added_quantity, old_lot_number FROM production_history WHERE history_id = :history_id");
+        $stmt = self::getConnection()->prepare("SELECT history_id, poi_id, po_id, lot_number, added_quantity, previous_quantity, new_quantity, item_id, item_description FROM production_history WHERE history_id = :history_id");
         $stmt->execute(['history_id' => $historyId]);
         return $stmt->fetch();
     }
@@ -715,16 +798,140 @@ class WarehouseModel extends BaseModel {
         }
         if (!empty($filters['delivery_status'])) {
             if ($filters['delivery_status'] === 'open') {
-                $sql .= " AND po.delivered_quantity < po.total_quantity";
+                $sql .= " AND po.manually_closed = 0 AND po.delivered_quantity < po.total_quantity
+                          AND EXISTS (SELECT 1 FROM purchase_order_items oc WHERE oc.po_id = po.po_id AND oc.manually_closed = 0 AND oc.delivered_quantity < oc.quantity)";
             } elseif ($filters['delivery_status'] === 'closed') {
-                $sql .= " AND po.delivered_quantity >= po.total_quantity";
+                $sql .= " AND (po.manually_closed = 1 OR po.delivered_quantity >= po.total_quantity
+                          OR NOT EXISTS (SELECT 1 FROM purchase_order_items cc WHERE cc.po_id = po.po_id AND cc.manually_closed = 0 AND cc.delivered_quantity < cc.quantity))";
             }
         }
 
-        $sql .= " ORDER BY po.last_update DESC";
+        $sql .= " ORDER BY CASE
+                        WHEN po.manually_closed = 1
+                            OR (SELECT COALESCE(SUM(poiS2.delivered_quantity), 0) FROM purchase_order_items poiS2 WHERE poiS2.po_id = po.po_id) >= (SELECT COALESCE(SUM(poiQ2.quantity), 0) FROM purchase_order_items poiQ2 WHERE poiQ2.po_id = po.po_id)
+                            OR NOT EXISTS (SELECT 1 FROM purchase_order_items cci2 WHERE cci2.po_id = po.po_id AND cci2.manually_closed = 0 AND cci2.delivered_quantity < cci2.quantity) THEN 2
+                        WHEN (SELECT COALESCE(SUM(poiD2.delivered_quantity), 0) FROM purchase_order_items poiD2 WHERE poiD2.po_id = po.po_id) > 0 THEN 0
+                        ELSE 1
+                    END ASC,
+                    po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
+    }
+
+    public function closePurchaseOrder($poId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_orders SET manually_closed = 1, closed_at = NOW() WHERE po_id = :po_id AND `remove` = 0");
+        $stmt->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_order_items
+                        SET delivered_before_close = delivered_quantity,
+                            delivered_quantity = quantity,
+                            manually_closed = 1,
+                            closed_at = NOW()
+                        WHERE po_id = :po_id AND manually_closed = 0")
+            ->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_orders po
+                        SET po.delivered_quantity = (SELECT COALESCE(SUM(poi.delivered_quantity), 0) FROM purchase_order_items poi WHERE poi.po_id = po.po_id)
+                        WHERE po.po_id = :po_id")
+            ->execute(['po_id' => $poId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function reopenPurchaseOrder($poId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_orders SET manually_closed = 0, closed_at = NULL WHERE po_id = :po_id AND `remove` = 0");
+        $stmt->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_order_items
+                        SET delivered_quantity = COALESCE(delivered_before_close, delivered_quantity),
+                            delivered_before_close = NULL,
+                            manually_closed = 0,
+                            closed_at = NULL
+                        WHERE po_id = :po_id")
+            ->execute(['po_id' => $poId]);
+        $conn->prepare("UPDATE purchase_orders po
+                        SET po.delivered_quantity = (SELECT COALESCE(SUM(poi.delivered_quantity), 0) FROM purchase_order_items poi WHERE poi.po_id = po.po_id)
+                        WHERE po.po_id = :po_id")
+            ->execute(['po_id' => $poId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function deletePurchaseOrder($poId) {
+        $conn = self::getConnection();
+
+        $poStmt = $conn->prepare("SELECT po_id FROM purchase_orders WHERE po_id = :po_id AND `remove` = 0");
+        $poStmt->execute(['po_id' => $poId]);
+        if (!$poStmt->fetch()) {
+            return ['success' => false, 'error' => 'Purchase order not found'];
+        }
+
+        $deliveryStmt = $conn->prepare("SELECT COUNT(*) FROM deliveries WHERE po_id = :po_id AND `remove` = 0");
+        $deliveryStmt->execute(['po_id' => $poId]);
+        if ($deliveryStmt->fetchColumn() > 0) {
+            return ['success' => false, 'error' => 'Cannot delete: PO has existing deliveries'];
+        }
+
+        $lotStmt = $conn->prepare("SELECT COUNT(*) FROM production_lots WHERE po_id = :po_id AND `is_removed` = 0");
+        $lotStmt->execute(['po_id' => $poId]);
+        if ($lotStmt->fetchColumn() > 0) {
+            return ['success' => false, 'error' => 'Cannot delete: PO has production lots'];
+        }
+
+        $histStmt = $conn->prepare("SELECT COUNT(*) FROM production_history WHERE po_id = :po_id AND `is_removed` = 0");
+        $histStmt->execute(['po_id' => $poId]);
+        if ($histStmt->fetchColumn() > 0) {
+            return ['success' => false, 'error' => 'Cannot delete: PO has production history'];
+        }
+
+        $stmt = $conn->prepare("UPDATE purchase_orders SET `remove` = 1 WHERE po_id = :po_id AND `remove` = 0");
+        $stmt->execute(['po_id' => $poId]);
+        if ($stmt->rowCount() === 0) {
+            return ['success' => false, 'error' => 'Failed to delete purchase order'];
+        }
+
+        return ['success' => true];
+    }
+
+    public function closePurchaseOrderItem($poiId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_order_items
+                                SET delivered_before_close = delivered_quantity,
+                                    delivered_quantity = quantity,
+                                    manually_closed = 1,
+                                    closed_at = NOW()
+                                WHERE poi_id = :poi_id");
+        $stmt->execute(['poi_id' => $poiId]);
+        if ($stmt->rowCount() > 0) {
+            $conn->prepare("UPDATE purchase_orders po
+                            SET po.manually_closed = 1,
+                                po.closed_at = NOW(),
+                                po.delivered_quantity = (SELECT COALESCE(SUM(poi.delivered_quantity), 0) FROM purchase_order_items poi WHERE poi.po_id = po.po_id)
+                            WHERE po.po_id = (SELECT po_id FROM purchase_order_items WHERE poi_id = :poi_id)
+                            AND po.`remove` = 0
+                            AND NOT EXISTS (SELECT 1 FROM purchase_order_items oi WHERE oi.po_id = po.po_id AND oi.manually_closed = 0 AND oi.delivered_quantity < oi.quantity)")
+                ->execute(['poi_id' => $poiId]);
+        }
+        return $stmt->rowCount() > 0;
+    }
+
+    public function reopenPurchaseOrderItem($poiId) {
+        $conn = self::getConnection();
+        $stmt = $conn->prepare("UPDATE purchase_order_items
+                                SET delivered_quantity = COALESCE(delivered_before_close, delivered_quantity),
+                                    delivered_before_close = NULL,
+                                    manually_closed = 0,
+                                    closed_at = NULL
+                                WHERE poi_id = :poi_id");
+        $stmt->execute(['poi_id' => $poiId]);
+        if ($stmt->rowCount() > 0) {
+            $conn->prepare("UPDATE purchase_orders po
+                            SET po.manually_closed = 0,
+                                po.closed_at = NULL,
+                                po.delivered_quantity = (SELECT COALESCE(SUM(poi.delivered_quantity), 0) FROM purchase_order_items poi WHERE poi.po_id = po.po_id)
+                            WHERE po.po_id = (SELECT po_id FROM purchase_order_items WHERE poi_id = :poi_id)
+                            AND po.`remove` = 0")
+                ->execute(['poi_id' => $poiId]);
+        }
+        return $stmt->rowCount() > 0;
     }
 
     public function getDeliveriesFiltered($filters = []) {
@@ -871,7 +1078,7 @@ class WarehouseModel extends BaseModel {
         $stmt->execute($params);
         $rows = $stmt->fetchAll();
 
-        $transferredSql = "SELECT pl.po_id as target_po_id, pl.poi_id, pl.lot_number, i.item_description, SUM(pl.quantity_produced) as transfer_qty, po.customer_po_number as source_po_number
+        $transferredSql = "SELECT pl.item_id, pl.po_id as target_po_id, pl.poi_id, pl.lot_number, i.item_description, SUM(pl.quantity_produced) as transfer_qty, po.customer_po_number as source_po_number
             FROM production_lots pl
             LEFT JOIN purchase_order_items poi ON pl.poi_id = poi.poi_id
             LEFT JOIN items i ON poi.item_id = i.item_id
@@ -882,27 +1089,20 @@ class WarehouseModel extends BaseModel {
             $transferredSql .= " AND pl.lot_number = :filter_lot";
             $transferredParams['filter_lot'] = $filters['lot_number'];
         }
-        $transferredSql .= " GROUP BY pl.po_id, pl.poi_id, pl.lot_number, i.item_description, po.customer_po_number";
+        $transferredSql .= " GROUP BY pl.item_id, pl.po_id, pl.poi_id, pl.lot_number, i.item_description, po.customer_po_number";
         $transferredStmt = self::getConnection()->prepare($transferredSql);
         $transferredStmt->execute($transferredParams);
         $transferredLots = $transferredStmt->fetchAll(\PDO::FETCH_ASSOC);
         $transferredMap = [];
-        $poiTransferredTotals = [];
         foreach ($transferredLots as $tl) {
-            $key = $tl['target_po_id'] . '|' . $tl['lot_number'] . '|' . ($tl['item_description'] ?? '');
+            $key = ($tl['item_id'] ?? 0) . '|' . $tl['lot_number'];
             $transferredMap[$key] = ['qty' => (int)$tl['transfer_qty'], 'source' => $tl['source_po_number'] ?? ''];
-            $poiKey = $tl['target_po_id'] . '|' . $tl['poi_id'];
-            $poiTransferredTotals[$poiKey] = ($poiTransferredTotals[$poiKey] ?? 0) + (int)$tl['transfer_qty'];
         }
 
         $lotItemTotals = [];
-        $poiTotals = [];
         foreach ($rows as &$row) {
             $lot = $row['lot_number'] ?? '';
-            $item = $row['item_description'] ?? '';
-            $poId = $row['po_id'];
-            $lotItemKey = $poId . '|' . $lot . '|' . $item;
-            $pid = $row['poi_id'];
+            $lotItemKey = ($row['item_id'] ?? 0) . '|' . $lot;
 
             if (!isset($lotItemTotals[$lotItemKey])) {
                 if (isset($transferredMap[$lotItemKey]) && !empty($transferredMap[$lotItemKey]['qty'])) {
@@ -916,13 +1116,6 @@ class WarehouseModel extends BaseModel {
             $row['computed_prev_lot_qty'] = $lotItemTotals[$lotItemKey];
             $lotItemTotals[$lotItemKey] += $row['added_quantity'];
             $row['computed_new_lot_qty'] = $lotItemTotals[$lotItemKey];
-
-            if (!isset($poiTotals[$pid])) {
-                $poiKey = $poId . '|' . $pid;
-                $poiTotals[$pid] = $poiTransferredTotals[$poiKey] ?? 0;
-            }
-            $poiTotals[$pid] += $row['added_quantity'];
-            $row['computed_po_qty'] = $poiTotals[$pid];
         }
         unset($row);
 
@@ -941,7 +1134,9 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po 
                 LEFT JOIN customers c ON po.customer_id = c.customer_id 
                 LEFT JOIN users u ON po.requested_by = u.user_id 
-                WHERE po.`remove` = 0 
+                WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND EXISTS (SELECT 1 FROM purchase_order_items oi2 WHERE oi2.po_id = po.po_id AND oi2.manually_closed = 0)
                 AND po.delivered_quantity < po.total_quantity";
         $params = [];
 
@@ -1061,12 +1256,13 @@ class WarehouseModel extends BaseModel {
         $poiStmt->execute(['poi_id' => $poi_id]);
         $item_id = $poiStmt->fetchColumn();
 
-        $sql = "SELECT MIN(lot_id) as lot_id, poi_id, lot_number, SUM(quantity_produced) as quantity_produced,
+        // Group strictly by lot_number so every lot appears once with all quantities summed
+        $sql = "SELECT MIN(lot_id) as lot_id, MIN(poi_id) as poi_id, lot_number, SUM(quantity_produced) as quantity_produced,
                        MIN(lot_date) as lot_date, MIN(created_by) as created_by, MIN(date_created) as date_created
-                FROM production_lots 
+                FROM production_lots
                 WHERE (poi_id = :poi_id" . ($item_id ? " OR (item_id = :item_id AND poi_id IS NULL)" : "") . ")
-                AND `is_removed` = 0 
-                GROUP BY poi_id, lot_number
+                AND `is_removed` = 0
+                GROUP BY lot_number
                 ORDER BY lot_number ASC, date_created ASC";
         $params = ['poi_id' => $poi_id];
         if ($item_id) $params['item_id'] = $item_id;
@@ -1112,10 +1308,17 @@ class WarehouseModel extends BaseModel {
         $allPoiIds = array_column($normalItems, 'poi_id');
         if (empty($allPoiIds)) return [];
 
+        // Include PO-item-bound lots AND independent lots (poi_id NULL) matching the PO's items
         $placeholders = implode(',', array_fill(0, count($allPoiIds), '?'));
-        $stmt2 = $conn->prepare("SELECT l.* FROM production_lots l 
-                WHERE l.poi_id IN ($placeholders) AND l.`is_removed` = 0");
-        $stmt2->execute(array_values($allPoiIds));
+        $itemIds = array_values(array_unique(array_filter(array_column($normalItems, 'item_id'))));
+        $itemPlaceholders = $itemIds ? implode(',', array_fill(0, count($itemIds), '?')) : null;
+        $sql = "SELECT l.* FROM production_lots l
+                WHERE (l.poi_id IN ($placeholders)
+                " . ($itemPlaceholders ? "OR (l.poi_id IS NULL AND l.item_id IN ($itemPlaceholders))" : "") . ")
+                AND l.`is_removed` = 0";
+        $order = array_merge(array_values($allPoiIds), $itemIds);
+        $stmt2 = $conn->prepare($sql);
+        $stmt2->execute($order);
         $lots = $stmt2->fetchAll();
 
         $merged = [];
@@ -1144,15 +1347,19 @@ class WarehouseModel extends BaseModel {
 
     public function getAvailableLotsForDelivery($poi_id) {
         $conn = self::getConnection();
-        $poiStmt = $conn->prepare("SELECT po_id FROM purchase_order_items WHERE poi_id = :poi_id");
+        $poiStmt = $conn->prepare("SELECT po_id, item_id FROM purchase_order_items WHERE poi_id = :poi_id");
         $poiStmt->execute(['poi_id' => $poi_id]);
-        $po_id = $poiStmt->fetchColumn();
-        if (!$po_id) return [];
+        $item = $poiStmt->fetch();
+        if (!$item || empty($item['po_id'])) return [];
+        $po_id = $item['po_id'];
+        $item_id = $item['item_id'];
 
-        $sql = "SELECT l.* FROM production_lots l 
-                WHERE l.poi_id = :poi_id AND l.`is_removed` = 0";
+        // PO-item-bound lots AND independent lots (poi_id NULL) of the same item
+        $sql = "SELECT l.* FROM production_lots l
+                WHERE (l.poi_id = :poi_id OR (l.poi_id IS NULL AND l.item_id = :item_id))
+                AND l.`is_removed` = 0";
         $stmt = $conn->prepare($sql);
-        $stmt->execute(['poi_id' => $poi_id]);
+        $stmt->execute(['poi_id' => $poi_id, 'item_id' => $item_id]);
         $lots = $stmt->fetchAll();
 
         $stmt2 = $conn->prepare("SELECT delivery_id, lot_items FROM deliveries 
@@ -1386,6 +1593,7 @@ class WarehouseModel extends BaseModel {
                         $temp[$key] = [
                             'delivery_id' => $d['delivery_id'],
                             'po_id' => $d['po_id'],
+                            'pallet_count' => $d['pallet_count'] ?? null,
                             'lot_number' => $li['lot_number'] ?? '',
                             'item_code' => $li['item_code'] ?? '',
                             'item_description' => $li['item_description'] ?? '',
@@ -1580,152 +1788,345 @@ class WarehouseModel extends BaseModel {
         $params = ['delivery_id' => $deliveryId];
 
         if (isset($data['dr_number'])) {
-            // Get current dr_number to store as old
-            $stmt = $conn->prepare("SELECT dr_number FROM deliveries WHERE delivery_id = :delivery_id");
-            $stmt->execute(['delivery_id' => $deliveryId]);
-            $current = $stmt->fetch();
-            if ($current && $current['dr_number'] !== $data['dr_number'] && !empty($current['dr_number'])) {
-                $fields[] = 'old_dr_number = :old_dr_number';
-                $params['old_dr_number'] = $current['dr_number'];
-            }
             $fields[] = 'dr_number = :dr_number';
-            $params['dr_number'] = $data['dr_number'];
+            $params['dr_number'] = trim($data['dr_number']);
         }
         if (isset($data['delivery_date'])) {
             $fields[] = 'delivery_date = :delivery_date';
             $params['delivery_date'] = $data['delivery_date'];
         }
+        if (array_key_exists('plate_number', $data)) {
+            $fields[] = 'plate_number = :plate_number';
+            $params['plate_number'] = trim($data['plate_number']);
+        }
+        if (array_key_exists('vehicle_type', $data)) {
+            $fields[] = 'vehicle_type = :vehicle_type';
+            $params['vehicle_type'] = trim($data['vehicle_type']);
+        }
+        if (array_key_exists('logistic_provider', $data)) {
+            $fields[] = 'logistic_provider = :logistic_provider';
+            $params['logistic_provider'] = trim($data['logistic_provider']);
+        }
+
+        // Recalculation targets, populated by PO reassignment and lot changes
+        $recalcPoiIds = [];
+        $recalcPoIds = [];
+
+        // Working copy of the delivery JSON shared by all change handlers
+        $stmt = $conn->prepare("SELECT po_id, poi_id, lot_items, delivery_quantity, old_quantity FROM deliveries WHERE delivery_id = :delivery_id");
+        $stmt->execute(['delivery_id' => $deliveryId]);
+        $deliveryBase = $stmt->fetch();
+        $workingLotItems = [];
+        $jsonDirty = false;
+        if ($deliveryBase) {
+            $workingLotItems = json_decode($deliveryBase['lot_items'] ?? '[]', true);
+            if (!is_array($workingLotItems)) $workingLotItems = [];
+        }
+
+        // Handle PO reassignment (clean overwrite: delivery re-linked to the new PO)
+        $newPoId = !empty($data['po_id']) ? intval($data['po_id']) : 0;
+        $codeToItemStmt = $conn->prepare("SELECT item_id, item_code FROM items WHERE item_code = :code");
+        $codeItemCache = [];
+        $getItemIdByCode = function($code) use ($conn, $codeToItemStmt, &$codeItemCache) {
+            $code = trim($code ?? '');
+            if ($code === '') return null;
+            if (array_key_exists($code, $codeItemCache)) return $codeItemCache[$code];
+            $codeToItemStmt->execute(['code' => $code]);
+            $iid = $codeToItemStmt->fetchColumn() ?: null;
+            $codeItemCache[$code] = $iid ? intval($iid) : null;
+            return $codeItemCache[$code];
+        };
+        if ($newPoId > 0 && $deliveryBase && intval($deliveryBase['po_id']) !== $newPoId) {
+            $poCheck = $conn->prepare("SELECT po_id FROM purchase_orders WHERE po_id = :po_id AND `remove` = 0");
+            $poCheck->execute(['po_id' => $newPoId]);
+            if ($poCheck->fetchColumn()) {
+                // remap each lot item to the POI of the new PO matching its item
+                $newPoisStmt = $conn->prepare("SELECT poi_id, item_id FROM purchase_order_items WHERE po_id = :po_id ORDER BY poi_id ASC");
+                $newPoisStmt->execute(['po_id' => $newPoId]);
+                $itemPoiMap = [];
+                $firstPoi = null;
+                foreach ($newPoisStmt->fetchAll() as $np) {
+                    if ($firstPoi === null) $firstPoi = intval($np['poi_id']);
+                    if (!isset($itemPoiMap[$np['item_id']])) $itemPoiMap[$np['item_id']] = intval($np['poi_id']);
+                }
+                if (!empty($workingLotItems)) {
+                    $mappedPoi = null;
+                    foreach ($workingLotItems as &$li) {
+                        $itemRef = $getItemIdByCode($li['item_code'] ?? '');
+                        if ($itemRef && isset($itemPoiMap[$itemRef])) {
+                            $li['poi_id'] = $itemPoiMap[$itemRef];
+                            if ($mappedPoi === null) $mappedPoi = $li['poi_id'];
+                            if (!in_array($li['poi_id'], $recalcPoiIds)) $recalcPoiIds[] = $li['poi_id'];
+                        }
+                    }
+                    unset($li);
+                    $jsonDirty = true;
+                    $fields[] = 'poi_id = :poi_id_remap';
+                    $params['poi_id_remap'] = $mappedPoi ?? ($firstPoi ?? null);
+                }
+                $fields[] = 'po_id = :po_id';
+                $params['po_id'] = $newPoId;
+                // old PO keeps its delivered figures correct after re-link
+                if (!empty($deliveryBase['poi_id']) && !in_array(intval($deliveryBase['poi_id']), $recalcPoiIds)) {
+                    $recalcPoiIds[] = intval($deliveryBase['poi_id']);
+                }
+                if (!empty($deliveryBase['po_id'])) $recalcPoIds[] = intval($deliveryBase['po_id']);
+                $recalcPoIds[] = $newPoId;
+                // re-link uploaded DR receipts to the new PO
+                $conn->prepare("UPDATE delivery_receipts SET po_id = :po_id WHERE delivery_id = :delivery_id AND `remove` = 0")
+                    ->execute(['po_id' => $newPoId, 'delivery_id' => $deliveryId]);
+            }
+        }
+
+        $targetPoId = $newPoId > 0 ? $newPoId : intval($deliveryBase['po_id'] ?? 0);
+
+        // Helper: map of item_id => poi_id for a PO
+        $getPoiMapForPo = function($poId) use ($conn) {
+            $stmtP = $conn->prepare("SELECT poi_id, item_id FROM purchase_order_items WHERE po_id = :po_id");
+            $stmtP->execute(['po_id' => $poId]);
+            $map = [];
+            foreach ($stmtP->fetchAll() as $p) {
+                if (!isset($map[$p['item_id']])) $map[$p['item_id']] = intval($p['poi_id']);
+            }
+            return $map;
+        };
+        // Helper: consumed qty for (item_id, lot_number) from OTHER deliveries' JSON,
+        // keyed by (item_code, lot_number) so orphaned lot_id references can't skew it
+        $consumedByOthers = function($itemId, $lotNumber) use ($conn, $deliveryId, $getItemIdByCode) {
+            $codeStmt = $conn->prepare("SELECT item_code, item_description FROM items WHERE item_id = :item_id");
+            $codeStmt->execute(['item_id' => $itemId]);
+            $itemRow = $codeStmt->fetch();
+            $itemCode = $itemRow['item_code'] ?? '';
+            $key = $itemCode . '|' . $lotNumber;
+            $consumedStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
+            $consumedStmt->execute(['delivery_id' => $deliveryId]);
+            $consumed = 0;
+            while ($row = $consumedStmt->fetch()) {
+                $items = json_decode($row['lot_items'], true);
+                if (!is_array($items)) continue;
+                foreach ($items as $li) {
+                    if (($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '') === $key) {
+                        $consumed += intval($li['qty'] ?? 0);
+                    }
+                }
+            }
+            $rowsStmt = $conn->prepare("SELECT COALESCE(SUM(quantity_produced), 0) FROM production_lots
+                WHERE lot_number = :lot_number AND `is_removed` = 0
+                AND (item_id = :item_id OR poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
+            $rowsStmt->execute(['lot_number' => $lotNumber, 'item_id' => $itemId, 'item_id2' => $itemId]);
+            return ['available_lots' => [], 'produced' => (int)$rowsStmt->fetchColumn(), 'consumed' => $consumed];
+        };
+
+        // Handle item / lot reassignment (clean overwrite of mis-clicked item or lot)
+        $itemChanges = $data['item_changes'] ?? [];
+        foreach ($itemChanges as $change) {
+            if (empty($workingLotItems)) break;
+            $groupLot = trim($change['old_lot_number'] ?? '');
+            $groupItemCode = trim($change['old_item_code'] ?? '');
+            $newLotId = intval($change['new_lot_id'] ?? 0);
+            $newQty = intval($change['new_qty'] ?? 0) ?: intval($change['old_qty'] ?? 0);
+
+            $groupIndices = [];
+            $oldQtySum = 0;
+            $oldPois = [];
+            foreach ($workingLotItems as $idx => $li) {
+                if (($li['lot_number'] ?? '') === $groupLot && ($li['item_code'] ?? '') === $groupItemCode) {
+                    $groupIndices[] = $idx;
+                    $oldQtySum += intval($li['qty'] ?? 0);
+                    if (!empty($li['poi_id'])) $oldPois[] = intval($li['poi_id']);
+                }
+            }
+            if (empty($groupIndices) || !$newLotId) continue;
+
+            $stmtLot = $conn->prepare("SELECT pl.lot_id, pl.poi_id, pl.item_id, pl.lot_number, pl.pcs_per_case,
+                    i.item_code, i.item_description, i.item_uom, i.uom_conversion
+                FROM production_lots pl
+                LEFT JOIN items i ON pl.item_id = i.item_id
+                WHERE pl.lot_id = :lot_id AND pl.`is_removed` = 0");
+            $stmtLot->execute(['lot_id' => $newLotId]);
+            $newLot = $stmtLot->fetch();
+            if (!$newLot) {
+                return ['success' => false, 'error' => 'The selected lot is no longer available.'];
+            }
+            $newItemId = intval($newLot['item_id'] ?? 0);
+            if (!$newItemId && !empty($newLot['poi_id'])) {
+                $stmtItem = $conn->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id");
+                $stmtItem->execute(['poi_id' => $newLot['poi_id']]);
+                $newItemId = intval($stmtItem->fetchColumn() ?: 0);
+            }
+            if (!$newItemId) {
+                return ['success' => false, 'error' => 'The selected lot has no resolvable item.'];
+            }
+
+            // Availability across all rows sharing (item, lot_number), minus other deliveries' consumption
+            $scope = $consumedByOthers($newItemId, $newLot['lot_number']);
+            $available = $scope['produced'] - $scope['consumed'];
+            if ($newQty > $available) {
+                return ['success' => false, 'error' => 'Cannot deliver ' . $newQty . ' of lot ' . $newLot['lot_number'] . '. Only ' . max(0, $available) . ' available (produced: ' . $scope['produced'] . ', delivered by others: ' . $scope['consumed'] . ').'];
+            }
+
+            // Apply overwrite: first group entry becomes the reference, other duplicates removed
+            $firstIdx = $groupIndices[0];
+            $keepEntry = $workingLotItems[$firstIdx];
+            $keepEntry['lot_id'] = intval($newLot['lot_id']);
+            $keepEntry['lot_number'] = $newLot['lot_number'];
+            if (!empty($newLot['item_code'])) $keepEntry['item_code'] = $newLot['item_code'];
+            if (!empty($newLot['item_description'])) $keepEntry['item_description'] = $newLot['item_description'];
+            if (!empty($newLot['item_uom'])) $keepEntry['item_uom'] = $newLot['item_uom'];
+            if (!empty($newLot['uom_conversion'])) $keepEntry['uom_conversion'] = intval($newLot['uom_conversion']);
+            $keepEntry['qty'] = $newQty;
+            $poiMap = $getPoiMapForPo($targetPoId);
+            if (isset($poiMap[$newItemId])) {
+                $keepEntry['poi_id'] = $poiMap[$newItemId];
+            }
+
+            $replace = [];
+            foreach ($workingLotItems as $idx => $li) {
+                if ($idx === $firstIdx) $replace[] = $keepEntry;
+                elseif (!in_array($idx, $groupIndices)) $replace[] = $li;
+            }
+            $workingLotItems = $replace;
+            $jsonDirty = true;
+
+            // Old linkage gets its delivered figures re-checked
+            foreach ($oldPois as $op) {
+                if (!in_array($op, $recalcPoiIds)) $recalcPoiIds[] = $op;
+            }
+            if (!empty($deliveryBase['po_id'])) $recalcPoIds[] = intval($deliveryBase['po_id']);
+            if ($targetPoId) $recalcPoIds[] = $targetPoId;
+            if (!empty($keepEntry['poi_id']) && !in_array(intval($keepEntry['poi_id']), $recalcPoiIds)) {
+                $recalcPoiIds[] = intval($keepEntry['poi_id']);
+            }
+        }
 
         // Handle lot quantity changes
         $lotChanges = $data['lot_changes'] ?? [];
-        if (!empty($lotChanges)) {
-            // Get current lot_items
-            $stmt = $conn->prepare("SELECT lot_items, po_id, poi_id, delivery_quantity FROM deliveries WHERE delivery_id = :delivery_id");
-            $stmt->execute(['delivery_id' => $deliveryId]);
-            $delivery = $stmt->fetch();
-            if ($delivery) {
-                $lotItems = json_decode($delivery['lot_items'] ?? '[]', true);
-                if (!is_array($lotItems)) $lotItems = [];
+        if ($deliveryBase && !empty($lotChanges)) {
+            // Validate: check available quantity for each lot change (group-level math:
+            // produced across all rows of (item, lot_number) minus other deliveries' consumption)
+            foreach ($lotChanges as $change) {
+                $changeLotId = intval($change['lot_id'] ?? 0);
+                $newQty = intval($change['new_qty'] ?? 0);
 
-                // Validate: check available quantity for each lot change
-                foreach ($lotChanges as $change) {
-                    $changeLotId = intval($change['lot_id'] ?? 0);
-                    $newQty = intval($change['new_qty'] ?? 0);
-
-                    // Get lot produced quantity
-                    $stmtLot = $conn->prepare("SELECT quantity_produced FROM production_lots WHERE lot_id = :lot_id AND `is_removed` = 0");
-                    $stmtLot->execute(['lot_id' => $changeLotId]);
-                    $lotProduced = $stmtLot->fetchColumn();
-
-                    // Count this lot from OTHER deliveries' lot_items JSON
-                    $stmtJson = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
-                    $stmtJson->execute(['delivery_id' => $deliveryId]);
-                    $otherJsonDelivered = 0;
-                    while ($row = $stmtJson->fetch()) {
-                        $items = json_decode($row['lot_items'], true);
-                        if (!is_array($items)) continue;
-                        foreach ($items as $li) {
-                            if (isset($li['lot_id']) && intval($li['lot_id']) === $changeLotId) {
-                                $otherJsonDelivered += intval($li['qty'] ?? 0);
-                            }
-                        }
+                // Find the current entry to learn its item/lot identity
+                $entryCode = null;
+                $entryLot = null;
+                foreach ($workingLotItems as $li) {
+                    if (isset($li['lot_id']) && intval($li['lot_id']) === $changeLotId) {
+                        $entryCode = $li['item_code'] ?? '';
+                        $entryLot = $li['lot_number'] ?? '';
+                        break;
                     }
+                }
+                if ($entryLot === null || !$entryCode) continue;
 
-                    // Get current qty for this lot in THIS delivery
-                    $currentQty = 0;
-                    foreach ($lotItems as $li) {
-                        if (isset($li['lot_id']) && intval($li['lot_id']) === $changeLotId) {
-                            $currentQty = intval($li['qty'] ?? 0);
-                            break;
+                $entryItemId = $getItemIdByCode($entryCode);
+                if (!$entryItemId) continue;
+
+                // Group produced across all rows sharing (item, lot_number)
+                $stmtLot = $conn->prepare("SELECT COALESCE(SUM(quantity_produced), 0) FROM production_lots
+                    WHERE lot_number = :lot_number AND `is_removed` = 0
+                    AND (item_id = :item_id OR poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))");
+                $stmtLot->execute(['lot_number' => $entryLot, 'item_id' => $entryItemId, 'item_id2' => $entryItemId]);
+                $lotProduced = (int)$stmtLot->fetchColumn();
+
+                // Count consumption by (item_code, lot_number) from OTHER deliveries' JSON
+                $stmtJson = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
+                $stmtJson->execute(['delivery_id' => $deliveryId]);
+                $otherJsonDelivered = 0;
+                while ($row = $stmtJson->fetch()) {
+                    $items = json_decode($row['lot_items'], true);
+                    if (!is_array($items)) continue;
+                    foreach ($items as $li) {
+                        if (($li['item_code'] ?? '') === $entryCode && ($li['lot_number'] ?? '') === $entryLot) {
+                            $otherJsonDelivered += intval($li['qty'] ?? 0);
                         }
-                    }
-
-                    // Available = produced - (other deliveries' qty for this lot)
-                    // The current delivery's old qty is being replaced, so it doesn't count
-                    $available = intval($lotProduced) - $otherJsonDelivered;
-
-                    if ($newQty > $available) {
-                        return ['success' => false, 'error' => 'Cannot set quantity to ' . $newQty . '. Only ' . $available . ' available for lot ' . $changeLotId . ' (produced: ' . $lotProduced . ', delivered by others: ' . $otherJsonDelivered . ')'];
                     }
                 }
 
-                foreach ($lotChanges as $change) {
-                    $changeLotId = intval($change['lot_id'] ?? 0);
-                    $newQty = intval($change['new_qty'] ?? 0);
-                    $actualConv = !empty($change['actual_uom_conversion']) ? intval($change['actual_uom_conversion']) : null;
-                    foreach ($lotItems as &$li) {
-                        if (isset($li['lot_id']) && intval($li['lot_id']) === $changeLotId) {
-                            $oldQty = intval($li['qty'] ?? 0);
-                            $li['qty'] = $newQty;
-                            if ($actualConv !== null) {
-                                $li['actual_uom_conversion'] = $actualConv;
-                            }
-                            if ($oldQty !== $newQty) {
-                                $existingOld = json_decode($delivery['old_quantity'] ?? '{}', true);
-                                if (!is_array($existingOld)) $existingOld = [];
-                                $existingOld[strval($changeLotId)] = $oldQty;
-                                $fields[] = 'old_quantity = :old_quantity';
-                                $params['old_quantity'] = json_encode($existingOld);
-                            }
-                            break;
+                // Available = produced - (other deliveries' qty for this lot)
+                // The current delivery's old qty is being replaced, so it doesn't count
+                $available = $lotProduced - $otherJsonDelivered;
+
+                if ($newQty > $available) {
+                    return ['success' => false, 'error' => 'Cannot set quantity to ' . $newQty . '. Only ' . max(0, $available) . ' available for lot ' . $entryLot . ' (produced: ' . $lotProduced . ', delivered by others: ' . $otherJsonDelivered . ')'];
+                }
+            }
+
+            foreach ($lotChanges as $change) {
+                $changeLotId = intval($change['lot_id'] ?? 0);
+                $newQty = intval($change['new_qty'] ?? 0);
+                $actualConv = !empty($change['actual_uom_conversion']) ? intval($change['actual_uom_conversion']) : null;
+                foreach ($workingLotItems as &$li) {
+                    if (isset($li['lot_id']) && intval($li['lot_id']) === $changeLotId) {
+                        $oldQty = intval($li['qty'] ?? 0);
+                        $li['qty'] = $newQty;
+                        if ($actualConv !== null) {
+                            $li['actual_uom_conversion'] = $actualConv;
                         }
+                        if ($oldQty !== $newQty) {
+                            $existingOld = json_decode($deliveryBase['old_quantity'] ?? '{}', true);
+                            if (!is_array($existingOld)) $existingOld = [];
+                            $existingOld[strval($changeLotId)] = $oldQty;
+                            $fields[] = 'old_quantity = :old_quantity';
+                            $params['old_quantity'] = json_encode($existingOld);
+                        }
+                        break;
                     }
                 }
                 unset($li);
+            }
+            $jsonDirty = true;
+        }
 
-                // Group lot_items by lot_number to merge same lots
-                $groupedLotItems = [];
-                foreach ($lotItems as $li) {
-                    $key = $li['lot_number'] ?? uniqid();
-                    if (!isset($groupedLotItems[$key])) {
-                        $groupedLotItems[$key] = $li;
-                        $groupedLotItems[$key]['qty'] = 0;
-                    }
-                    $groupedLotItems[$key]['qty'] += intval($li['qty'] ?? 0);
-                    if (isset($li['returned_qty'])) {
-                        $groupedLotItems[$key]['returned_qty'] = ($groupedLotItems[$key]['returned_qty'] ?? 0) + intval($li['returned_qty']);
-                    }
+        // Persist the (possibly rewritten) lot items JSON and recompute delivery quantity
+        if ($deliveryBase && ($jsonDirty || !empty($lotChanges))) {
+            // Group lot_items by lot_number to merge same lots
+            $groupedLotItems = [];
+            foreach ($workingLotItems as $li) {
+                $key = $li['lot_number'] ?? uniqid();
+                if (!isset($groupedLotItems[$key])) {
+                    $groupedLotItems[$key] = $li;
+                    $groupedLotItems[$key]['qty'] = 0;
                 }
-                $lotItems = array_values($groupedLotItems);
-
-                // Recalculate delivery_quantity
-                $newDeliveryQty = 0;
-                foreach ($lotItems as $li) {
-                    $newDeliveryQty += intval($li['qty'] ?? 0);
-                }
-
-                $fields[] = 'lot_items = :lot_items';
-                $params['lot_items'] = json_encode($lotItems);
-                $fields[] = 'delivery_quantity = :delivery_quantity';
-                $params['delivery_quantity'] = $newDeliveryQty;
-
-                // Recalculate purchase_order_items.delivered_quantity for ALL poi_ids
-                $poiIds = [];
-                if (!empty($delivery['poi_id'])) {
-                    $poiIds[] = $delivery['poi_id'];
-                }
-                foreach ($lotItems as $li) {
-                    if (!empty($li['poi_id']) && !in_array($li['poi_id'], $poiIds)) {
-                        $poiIds[] = $li['poi_id'];
-                    }
-                }
-                foreach ($poiIds as $poiId) {
-                    $conn->prepare("UPDATE purchase_order_items poi SET delivered_quantity = GREATEST(0,
-                        (SELECT COALESCE(SUM(d.delivery_quantity), 0) FROM deliveries d
-                        WHERE d.poi_id = poi.poi_id AND d.`remove` = 0)
-                        - COALESCE((SELECT SUM(b.quantity) FROM backloads b WHERE b.poi_id = poi.poi_id AND b.`remove` = 0), 0)
-                    ) WHERE poi.poi_id = :poi_id")->execute(['poi_id' => $poiId]);
-                }
-
-                // Recalculate purchase_orders.delivered_quantity
-                $poId = $delivery['po_id'];
-                if ($poId) {
-                    $conn->prepare("UPDATE purchase_orders po SET delivered_quantity = (
-                        SELECT COALESCE(SUM(delivered_quantity), 0) FROM purchase_order_items WHERE po_id = :po_id
-                    ) WHERE po.po_id = :po_id2")->execute(['po_id' => $poId, 'po_id2' => $poId]);
-                    $this->recalculatePODeliveryStatus($poId);
+                $groupedLotItems[$key]['qty'] += intval($li['qty'] ?? 0);
+                if (isset($li['returned_qty'])) {
+                    $groupedLotItems[$key]['returned_qty'] = ($groupedLotItems[$key]['returned_qty'] ?? 0) + intval($li['returned_qty']);
                 }
             }
+            $lotItems = array_values($groupedLotItems);
+
+            // Recalculate delivery_quantity
+            $newDeliveryQty = 0;
+            foreach ($lotItems as $li) {
+                $newDeliveryQty += intval($li['qty'] ?? 0);
+            }
+
+            $fields[] = 'lot_items = :lot_items';
+            $params['lot_items'] = json_encode($lotItems);
+            $fields[] = 'delivery_quantity = :delivery_quantity';
+            $params['delivery_quantity'] = $newDeliveryQty;
+
+            // Re-point delivery poi to the first (possibly remapped) item entry
+            if (!empty($lotItems[0]['poi_id'])) {
+                $fields[] = 'poi_id = :poi_id_main';
+                $params['poi_id_main'] = $lotItems[0]['poi_id'];
+            }
+
+            // Collect POI ids for delivered recalculation (performed after row update)
+            $poiIds = [];
+            if (!empty($deliveryBase['poi_id'])) {
+                $poiIds[] = $deliveryBase['poi_id'];
+            }
+            foreach ($lotItems as $li) {
+                if (!empty($li['poi_id']) && !in_array($li['poi_id'], $poiIds)) {
+                    $poiIds[] = $li['poi_id'];
+                }
+            }
+            foreach ($poiIds as $poiId) {
+                if (!in_array(intval($poiId), $recalcPoiIds)) $recalcPoiIds[] = intval($poiId);
+            }
+            $recalcPoIds[] = intval($deliveryBase['po_id']);
         }
 
         // Auto-resolve pending delivery reports when editing
@@ -1737,12 +2138,28 @@ class WarehouseModel extends BaseModel {
             $fields[] = "remarks_type = 'edited'";
         }
 
-        if (empty($fields)) return true;
+        if (!empty($fields)) {
+            $sql = "UPDATE deliveries SET " . implode(', ', $fields) .
+                   " WHERE delivery_id = :delivery_id AND `remove` = 0";
+            $stmt = $conn->prepare($sql);
+            $stmt->execute($params);
+        }
 
-        $sql = "UPDATE deliveries SET " . implode(', ', $fields) .
-               " WHERE delivery_id = :delivery_id AND `remove` = 0";
-        $stmt = $conn->prepare($sql);
-        $stmt->execute($params);
+        // Recalculate delivered quantities AFTER the delivery row reflects the edits
+        foreach (array_unique($recalcPoiIds) as $poiId) {
+            $conn->prepare("UPDATE purchase_order_items poi SET delivered_quantity = GREATEST(0,
+                (SELECT COALESCE(SUM(d.delivery_quantity), 0) FROM deliveries d
+                WHERE d.poi_id = poi.poi_id AND d.`remove` = 0)
+                - COALESCE((SELECT SUM(b.quantity) FROM backloads b WHERE b.poi_id = poi.poi_id AND b.`remove` = 0), 0)
+            ) WHERE poi.poi_id = :poi_id")->execute(['poi_id' => $poiId]);
+        }
+        foreach (array_unique(array_filter($recalcPoIds)) as $poId) {
+            $conn->prepare("UPDATE purchase_orders po SET delivered_quantity = (
+                SELECT COALESCE(SUM(delivered_quantity), 0) FROM purchase_order_items WHERE po_id = :po_id
+            ) WHERE po.po_id = :po_id2")->execute(['po_id' => $poId, 'po_id2' => $poId]);
+            $this->recalculatePODeliveryStatus($poId);
+        }
+
         $conn->commit();
         return true;
         } catch (\Exception $e) {
@@ -1826,7 +2243,9 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po 
                 LEFT JOIN customers c ON po.customer_id = c.customer_id 
                 LEFT JOIN users u ON po.requested_by = u.user_id 
-                WHERE po.`remove` = 0 
+                WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND EXISTS (SELECT 1 FROM purchase_order_items oi WHERE oi.po_id = po.po_id AND oi.manually_closed = 0)
                 AND po.produced_quantity > po.delivered_quantity
                 ORDER BY po.last_update DESC";
         $stmt = self::getConnection()->prepare($sql);
@@ -1925,82 +2344,159 @@ class WarehouseModel extends BaseModel {
         }
     }
 
-    public function editHistoryRecord($history_id, $new_added_quantity, $new_lot_number, $edited_by) {
+    public function editHistoryRecord($history_id, $new_added_quantity, $new_lot_number, $edited_by, $new_item_id = null) {
         $conn = self::getConnection();
         $conn->beginTransaction();
         try {
-            $stmt = $conn->prepare("SELECT poi_id, added_quantity, previous_quantity, po_id, lot_number FROM production_history WHERE history_id = :history_id");
+            $stmt = $conn->prepare("SELECT poi_id, po_id, added_quantity, previous_quantity, lot_number, item_id, item_description, date_created FROM production_history WHERE history_id = :history_id");
             $stmt->execute(['history_id' => $history_id]);
             $history = $stmt->fetch();
             if (!$history) { $conn->rollBack(); return false; }
 
-            $old_added = $history['added_quantity'];
-            $delta = $new_added_quantity - $old_added;
-            $new_new_quantity = $history['previous_quantity'] + $new_added_quantity;
-            $lot_changed = $new_lot_number !== $history['lot_number'];
+            $old_added = (int)$history['added_quantity'];
+            $old_lot = $history['lot_number'];
+            $old_item_id = $history['item_id'] ?: null;
+            $new_item_id = $new_item_id ? (int)$new_item_id : ($old_item_id ?: ($history['poi_id'] ? $this->getItemIdByPoi($history['poi_id']) : null));
+            $itemDescription = $history['item_description'];
+            if ($new_item_id) {
+                $itemStmt = $conn->prepare("SELECT item_code, item_description FROM items WHERE item_id = :item_id");
+                $itemStmt->execute(['item_id' => $new_item_id]);
+                $itemRow = $itemStmt->fetch();
+                if ($itemRow) {
+                    $itemDescription = $itemRow['item_description'];
+                }
+            }
 
-            $conn->prepare("UPDATE production_history 
-                SET added_quantity = :added, new_quantity = :new_qty, lot_number = :lot, 
-                    old_added_quantity = :old_added, old_lot_number = :old_lot,
-                    edited_by = :edited_by, date_edited = NOW()
+            $new_new_quantity = $history['previous_quantity'] + $new_added_quantity;
+            $lot_changed = $new_lot_number !== $old_lot;
+            $item_changed = $new_item_id && $old_item_id && (int)$new_item_id !== (int)$old_item_id;
+
+            // Reverse old stock contribution from production_lots (delivery availability source)
+            if ($old_lot && ($history['poi_id'] || $old_item_id)) {
+                if ($history['poi_id']) {
+                    if ($lot_changed || $item_changed) {
+                        $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
+                            WHERE poi_id = :poi_id AND lot_number = :lot_number AND item_id = :item_id AND `is_removed` = 0")
+                            ->execute([
+                                'removed_qty' => $old_added,
+                                'poi_id' => $history['poi_id'],
+                                'lot_number' => $old_lot,
+                                'item_id' => $old_item_id
+                            ]);
+                    } else {
+                        $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
+                            WHERE poi_id = :poi_id AND lot_number = :lot_number AND `is_removed` = 0")
+                            ->execute([
+                                'removed_qty' => $old_added,
+                                'poi_id' => $history['poi_id'],
+                                'lot_number' => $old_lot
+                            ]);
+                    }
+
+                    // Cleanly empty old lot rows when nothing remains after reversal
+                    if ($lot_changed || $item_changed) {
+                        $conn->prepare("UPDATE production_lots SET `is_removed` = 1
+                            WHERE poi_id = :poi_id AND lot_number = :lot_number AND quantity_produced <= 0 AND `is_removed` = 0")
+                            ->execute([
+                                'poi_id' => $history['poi_id'],
+                                'lot_number' => $old_lot
+                            ]);
+                    }
+                } elseif ($old_item_id) {
+                    // Independent FG lot: no POI link, reverse by item + lot
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = GREATEST(0, quantity_produced - :removed_qty)
+                        WHERE item_id = :item_id AND lot_number = :lot_number AND `is_removed` = 0")
+                        ->execute([
+                            'removed_qty' => $old_added,
+                            'item_id' => $old_item_id,
+                            'lot_number' => $old_lot
+                        ]);
+
+                    $conn->prepare("UPDATE production_lots SET `is_removed` = 1
+                        WHERE item_id = :item_id AND lot_number = :lot_number AND quantity_produced <= 0 AND `is_removed` = 0")
+                        ->execute([
+                            'item_id' => $old_item_id,
+                            'lot_number' => $old_lot
+                        ]);
+                }
+            }
+
+            // Overwrite the history record as the original entry (no edited tags, no old values)
+            $conn->prepare("UPDATE production_history
+                SET added_quantity = :added, new_quantity = :new_qty, lot_number = :lot,
+                    item_id = :item_id, item_description = :item_desc,
+                    old_added_quantity = NULL, old_lot_number = NULL,
+                    edited_by = NULL, date_edited = NULL
                 WHERE history_id = :history_id")
                 ->execute([
                     'added' => $new_added_quantity,
                     'new_qty' => $new_new_quantity,
                     'lot' => $new_lot_number,
-                    'old_added' => $old_added,
-                    'old_lot' => $history['lot_number'],
-                    'edited_by' => $edited_by,
+                    'item_id' => $new_item_id,
+                    'item_desc' => $itemDescription,
                     'history_id' => $history_id
                 ]);
 
-            if ($history['poi_id'] && $delta != 0) {
-                $this->recalculateProducedQuantity($history['poi_id'], $conn);
-            }
-
-            if ($lot_changed && $history['poi_id'] && $history['lot_number']) {
-                $check = $conn->prepare("SELECT lot_id, quantity_produced FROM production_lots 
-                    WHERE poi_id = :poi_id AND lot_number = :new_lot AND `is_removed` = 0");
-                $check->execute(['poi_id' => $history['poi_id'], 'new_lot' => $new_lot_number]);
-                $existingTarget = $check->fetch();
-
-                $oldLots = $conn->prepare("SELECT lot_id FROM production_lots 
-                    WHERE poi_id = :poi_id AND lot_number = :old_lot AND `is_removed` = 0");
-                $oldLots->execute(['poi_id' => $history['poi_id'], 'old_lot' => $history['lot_number']]);
-                $oldLotRows = $oldLots->fetchAll();
-
-                if ($existingTarget) {
-                    if ($delta != 0) {
-                        $conn->prepare("UPDATE production_lots SET quantity_produced = quantity_produced + :delta 
-                            WHERE lot_id = :lot_id")
-                            ->execute(['delta' => $delta, 'lot_id' => $existingTarget['lot_id']]);
-                    }
-                    foreach ($oldLotRows as $ol) {
-                        if ($ol['lot_id'] != $existingTarget['lot_id']) {
-                            $conn->prepare("UPDATE production_lots SET `is_removed` = 1 WHERE lot_id = :lot_id")
-                                ->execute(['lot_id' => $ol['lot_id']]);
-                        }
-                    }
+            // Apply the new stock contribution to production_lots under the new lot/item
+            if ($history['poi_id'] || $new_item_id) {
+                if ($history['poi_id']) {
+                    $applyCondition = "poi_id = :poi_id";
+                    $applyParams = ['poi_id' => $history['poi_id']];
                 } else {
-                    $conn->prepare("UPDATE production_lots SET lot_number = :new_lot 
-                        WHERE poi_id = :poi_id AND lot_number = :old_lot AND `is_removed` = 0")
-                        ->execute(['new_lot' => $new_lot_number, 'poi_id' => $history['poi_id'], 'old_lot' => $history['lot_number']]);
-
-                    if ($delta != 0) {
-                        $conn->prepare("UPDATE production_lots SET quantity_produced = quantity_produced + :delta 
-                            WHERE poi_id = :poi_id AND lot_number = :lot AND `is_removed` = 0")
-                            ->execute(['delta' => $delta, 'poi_id' => $history['poi_id'], 'lot' => $new_lot_number]);
-                    }
+                    $applyCondition = "poi_id IS NULL AND item_id = :item_id";
+                    $applyParams = ['item_id' => $new_item_id];
                 }
-            } elseif ($history['poi_id'] && $delta != 0) {
-                $conn->prepare("UPDATE production_lots SET quantity_produced = quantity_produced + :delta 
-                    WHERE poi_id = :poi_id AND lot_number = :lot AND `is_removed` = 0")
-                    ->execute(['delta' => $delta, 'poi_id' => $history['poi_id'], 'lot' => $history['lot_number']]);
+                if ($new_item_id) {
+                    $applyStmt = $conn->prepare("SELECT lot_id FROM production_lots
+                        WHERE $applyCondition AND lot_number = :lot_number AND `is_removed` = 0
+                        ORDER BY (item_id = :item_id_ord) DESC, (item_id IS NULL) DESC, lot_id ASC LIMIT 1");
+                    $applyParams['lot_number'] = $new_lot_number;
+                    $applyParams['item_id'] = $new_item_id;
+                    $applyParams['item_id_ord'] = $new_item_id;
+                    $applyStmt->execute($applyParams);
+                } else {
+                    $applyStmt = $conn->prepare("SELECT lot_id FROM production_lots
+                        WHERE $applyCondition AND lot_number = :lot_number AND `is_removed` = 0
+                        ORDER BY lot_id ASC LIMIT 1");
+                    $applyParams['lot_number'] = $new_lot_number;
+                    $applyStmt->execute($applyParams);
+                }
+                $targetLot = $applyStmt->fetch();
+
+                if ($targetLot) {
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = quantity_produced + :added, item_id = :item_id
+                        WHERE lot_id = :lot_id")
+                        ->execute(['added' => $new_added_quantity, 'item_id' => $new_item_id, 'lot_id' => $targetLot['lot_id']]);
+                } else {
+                    $conn->prepare("INSERT INTO production_lots (po_id, poi_id, item_id, lot_number, quantity_produced, lot_date, created_by, `is_removed`)
+                        VALUES (:po_id, :poi_id, :item_id, :lot_number, :qty, :lot_date, :created_by, 0)")
+                        ->execute([
+                            'po_id' => $history['po_id'],
+                            'poi_id' => $history['poi_id'],
+                            'item_id' => $new_item_id,
+                            'lot_number' => $new_lot_number,
+                            'qty' => $new_added_quantity,
+                            'lot_date' => date('Y-m-d', strtotime($history['date_created'] ?? 'now')),
+                            'created_by' => $edited_by
+                        ]);
+                }
+
+                if ($history['poi_id']) {
+                    $this->recalculateProducedQuantity($history['poi_id'], $conn);
+                }
             }
 
-            $conn->prepare("UPDATE production_reports SET status = 'resolved', new_lot_number = :new_lot, date_resolved = NOW()
-                WHERE history_id = :history_id AND status = 'pending'")
-                ->execute(['new_lot' => $new_lot_number, 'history_id' => $history_id]);
+            // Re-sync both lot groups from production history so quantities can never drift
+            if ($new_item_id) {
+                $this->reconcileLotGroup($new_item_id, $new_lot_number, $conn);
+            }
+            if (($lot_changed || $item_changed) && $old_item_id) {
+                $this->reconcileLotGroup($old_item_id, $old_lot, $conn);
+            }
+
+            // Resolve any pending reports for this record so no old flags linger
+            $conn->prepare("DELETE FROM production_reports WHERE history_id = :history_id")
+                ->execute(['history_id' => $history_id]);
 
             $conn->commit();
             return true;
@@ -2008,6 +2504,12 @@ class WarehouseModel extends BaseModel {
             $conn->rollBack();
             throw $e;
         }
+    }
+
+    private function getItemIdByPoi($poiId) {
+        $stmt = self::getConnection()->prepare("SELECT item_id FROM purchase_order_items WHERE poi_id = :poi_id");
+        $stmt->execute(['poi_id' => $poiId]);
+        return $stmt->fetchColumn() ?: null;
     }
 
     public function getWeeklyDeliveryStats($customerId = null, $weekOffset = 0) {
@@ -2113,6 +2615,8 @@ class WarehouseModel extends BaseModel {
                     poi.produced_quantity,
                     poi.delivered_quantity,
                     poi.unit_price,
+                    poi.manually_closed,
+                    po.manually_closed AS po_manually_closed,
                     po.customer_po_number,
                     po.date_created as po_date,
                     c.customer_name,
@@ -2317,13 +2821,19 @@ class WarehouseModel extends BaseModel {
         $allLotIds = $lotIdMap->fetchAll();
 
         $deliveredByKey = [];
-        foreach ($allLotIds as $lid) {
-            $key = $lid['lot_number'] . '_' . $lid['po_id'] . '_' . $lid['item_id'];
-            $deliveredByKey[$key] = ($deliveredByKey[$key] ?? 0) + ($allDelivered[intval($lid['lot_id'])] ?? 0);
+        $ddStmt = self::getConnection()->query("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND lot_items IS NOT NULL");
+        while ($r = $ddStmt->fetch()) {
+            $items = json_decode($r['lot_items'], true);
+            if (!is_array($items)) continue;
+            foreach ($items as $li) {
+                // keyed by (item_code, lot_number) — the immutable lot identity
+                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
+                $deliveredByKey[$k] = ($deliveredByKey[$k] ?? 0) + intval($li['qty'] ?? 0);
+            }
         }
 
         foreach ($allLots as &$lot) {
-            $key = $lot['lot_number'] . '_' . $lot['po_id'] . '_' . $lot['item_id'];
+            $key = ($lot['item_code'] ?? '') . '|' . $lot['lot_number'];
             $lot['quantity_delivered'] = $deliveredByKey[$key] ?? 0;
             $lotBackloaded = 0;
             foreach ($allLotIds as $lid) {
@@ -2333,7 +2843,43 @@ class WarehouseModel extends BaseModel {
             }
             $lot['quantity_backloaded'] = $lotBackloaded;
         }
-        return $allLots;
+        unset($lot);
+
+        // Consolidate to exactly one row per (Item, Lot Number): aggregate all quantities
+        $consolidated = [];
+        foreach ($allLots as $lot) {
+            $key = ($lot['item_id'] ?? 0) . '|' . $lot['lot_number'];
+            if (!isset($consolidated[$key])) {
+                $consolidated[$key] = $lot;
+                continue;
+            }
+            $agg = &$consolidated[$key];
+            $agg['quantity_produced'] += $lot['quantity_produced'];
+            $agg['quantity_delivered'] += $lot['quantity_delivered'];
+            $agg['quantity_backloaded'] += $lot['quantity_backloaded'];
+            // Prefer PO-linked representative info when available
+            if (empty($agg['poi_id']) && !empty($lot['poi_id'])) {
+                $agg['poi_id'] = $lot['poi_id'];
+                $agg['po_id'] = $lot['po_id'];
+                $agg['customer_po_number'] = $lot['customer_po_number'];
+                $agg['customer_name'] = $lot['customer_name'];
+            }
+            // Keep latest lot metadata
+            if (strtotime($lot['lot_date'] ?? '') > strtotime($agg['lot_date'] ?? '')) {
+                $agg['lot_date'] = $lot['lot_date'];
+                $agg['created_by_name'] = $lot['created_by_name'];
+                $agg['created_by'] = $lot['created_by'];
+            }
+        }
+        unset($agg);
+
+        $result = array_values($consolidated);
+        foreach ($result as &$lot) {
+            $lot['available_balance'] = max(0,
+                intval($lot['quantity_produced']) - intval($lot['quantity_delivered']) + intval($lot['quantity_backloaded']));
+        }
+        unset($lot);
+        return $result;
     }
 
     private function getLotIdsByItem($itemId) {
@@ -2460,6 +3006,12 @@ class WarehouseModel extends BaseModel {
                 FROM purchase_orders po
                 JOIN customers c ON c.customer_id = po.customer_id
                 WHERE po.`remove` = 0
+                AND po.manually_closed = 0
+                AND po.delivered_quantity < po.total_quantity
+                AND EXISTS (SELECT 1 FROM purchase_order_items ai
+                            WHERE ai.po_id = po.po_id
+                            AND ai.manually_closed = 0
+                            AND ai.delivered_quantity < ai.quantity)
                 ORDER BY po.date_created DESC";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute();
@@ -2692,6 +3244,8 @@ class WarehouseModel extends BaseModel {
                         'item_id' => $deduction['item_id'],
                         'lot_number' => $deduction['lot_number'],
                     ]);
+                // Guard: re-sync the group from history so quantities can never drift
+                $this->reconcileLotGroup($deduction['item_id'], $deduction['lot_number'], $conn);
             }
 
             $conn->commit();
@@ -2750,10 +3304,12 @@ class WarehouseModel extends BaseModel {
 
         $selectedPoMatch = $selectedPoId === null
             ? '1'
-            : '(l.po_id = ? OR poi.po_id = ? OR EXISTS (
+            : '(EXISTS (
                     SELECT 1 FROM purchase_order_items selected_poi
                     WHERE selected_poi.po_id = ?
                     AND selected_poi.item_id = COALESCE(i2.item_id, i.item_id)
+                    AND selected_poi.manually_closed = 0
+                    AND selected_poi.delivered_quantity < selected_poi.quantity
                 ))';
         $sql = "SELECT COALESCE(i2.item_id, i.item_id) as item_id,
                 COALESCE(i2.item_code, i.item_code) as item_code,
@@ -2770,28 +3326,36 @@ class WarehouseModel extends BaseModel {
                 LEFT JOIN purchase_orders po ON l.po_id = po.po_id
                 WHERE l.`is_removed` = 0
                 AND (i.`remove` = 0 OR i2.`remove` = 0)
-                AND COALESCE(i2.item_id, i.item_id) IS NOT NULL";
+                AND COALESCE(i2.item_id, i.item_id) IS NOT NULL
+                AND EXISTS (SELECT 1 FROM purchase_order_items open_poi
+                            JOIN purchase_orders open_po ON open_po.po_id = open_poi.po_id
+                            WHERE open_poi.item_id = COALESCE(i2.item_id, i.item_id)
+                            AND open_po.`remove` = 0
+                            AND open_po.manually_closed = 0
+                            AND open_po.delivered_quantity < open_po.total_quantity
+                            AND open_poi.manually_closed = 0
+                            AND open_poi.delivered_quantity < open_poi.quantity)";
 
-        $params = $selectedPoId === null ? [] : [$selectedPoId, $selectedPoId, $selectedPoId];
+        $params = $selectedPoId === null ? [] : [$selectedPoId];
 
         $stmt = $conn->prepare($sql);
         $stmt->execute($params);
         $lots = $stmt->fetchAll();
-        if (empty($lots)) return [];
+        if (empty($lots) && $selectedPoId === null) return [];
 
-        $deliveredStmt = $conn->prepare("SELECT delivery_id, lot_items FROM deliveries 
+        $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries 
                 WHERE lot_items IS NOT NULL AND `remove` = 0
                 ORDER BY delivery_date ASC, delivery_id ASC");
         $deliveredStmt->execute();
+        // Delivered is keyed by (item_code, lot_number) — the immutable identity of a lot —
+        // not by internal lot_id, so availability can never be inflated by lot_id drift
         $jsonDelivered = [];
         while ($r = $deliveredStmt->fetch()) {
             $items = json_decode($r['lot_items'], true);
             if (!is_array($items)) continue;
             foreach ($items as $li) {
-                if (isset($li['lot_id'])) {
-                    $lid = intval($li['lot_id']);
-                    $jsonDelivered[$lid] = ($jsonDelivered[$lid] ?? 0) + intval($li['qty'] ?? 0);
-                }
+                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
+                $jsonDelivered[$k] = ($jsonDelivered[$k] ?? 0) + intval($li['qty'] ?? 0);
             }
         }
 
@@ -2804,13 +3368,24 @@ class WarehouseModel extends BaseModel {
         }
 
         $grouped = [];
+        // First pass: aggregate produced per (item, lot_number) group
+        $groupProduced = [];
+        $groupBackload = [];
         foreach ($lots as $lot) {
-            $lid = $lot['lot_id'];
-            $available = max(0, $lot['quantity_produced'] - ($jsonDelivered[$lid] ?? 0) + ($jsonBackloaded[$lid] ?? 0));
-            if ($available <= 0) continue;
-
             $iid = $lot['item_id'];
             $ln = $lot['lot_number'];
+            $gk = $iid . '|' . $ln;
+            if (!isset($groupProduced[$gk])) {
+                $groupProduced[$gk] = 0;
+                $groupBackload[$gk] = 0;
+            }
+            $groupProduced[$gk] += intval($lot['quantity_produced']);
+            $groupBackload[$gk] += $jsonBackloaded[intval($lot['lot_id'])] ?? 0;
+        }
+        foreach ($lots as $lot) {
+            $iid = $lot['item_id'];
+            $ln = $lot['lot_number'];
+            $gk = $iid . '|' . $ln;
             if (!isset($grouped[$iid])) {
                 $grouped[$iid] = [
                     'item_id' => $iid,
@@ -2822,11 +3397,15 @@ class WarehouseModel extends BaseModel {
                 ];
             }
 
+            $deliveredKey = ($lot['item_code'] ?? '') . '|' . $ln;
+            $available = max(0, $groupProduced[$gk] - ($jsonDelivered[$deliveredKey] ?? 0) + $groupBackload[$gk]);
+            if ($available <= 0) continue;
+
             $key = $iid . '_' . $ln;
             if (!isset($grouped[$iid]['lots'][$key])) {
                 $grouped[$iid]['lots'][$key] = [
-                    'lot_id' => $lid,
-                    'lot_ids' => [$lid],
+                    'lot_id' => $lot['lot_id'],
+                    'lot_ids' => [$lot['lot_id']],
                     'lot_number' => $ln,
                     'available_quantity' => $available,
                     'po_id' => $lot['po_id'] ? intval($lot['po_id']) : null,
@@ -2836,15 +3415,45 @@ class WarehouseModel extends BaseModel {
                     'date_created' => $lot['date_created'],
                     'uom_conversion' => $lot['uom_conversion'] ?? null,
                     'in_selected_po' => (int)($lot['in_selected_po'] ?? 1),
-                    'sub_lots' => [['lot_id' => $lid, 'available' => $available]],
+                    'sub_lots' => [['lot_id' => $lot['lot_id'], 'available' => $available]],
                 ];
             } else {
                 $gl = &$grouped[$iid]['lots'][$key];
-                $gl['lot_ids'][] = $lid;
-                $gl['available_quantity'] += $available;
-                $gl['in_selected_po'] = (int)($gl['in_selected_po'] ?? 1) && (int)($lot['in_selected_po'] ?? 1);
-                $gl['sub_lots'][] = ['lot_id' => $lid, 'available' => $available];
+                $gl['lot_ids'][] = $lot['lot_id'];
+                $gl['available_quantity'] = $available;
+                // Lot stays selectable when ANY of its stock rows belongs to the selected PO
+                $gl['in_selected_po'] = (int)(($gl['in_selected_po'] ?? 0) || (int)($lot['in_selected_po'] ?? 0));
+                $gl['sub_lots'][] = ['lot_id' => $lot['lot_id'], 'available' => $available];
             }
+        }
+
+        // When a PO is selected, only its open items are visible (closed items
+        // of that PO are hidden), and every open item is listed even if it
+        // currently has no available stock.
+        if ($selectedPoId !== null) {
+            $openStmt = $conn->prepare("SELECT poi.item_id, i.item_code, i.item_description, i.item_uom, i.uom_conversion
+                    FROM purchase_order_items poi
+                    JOIN items i ON i.item_id = poi.item_id
+                    WHERE poi.po_id = ? AND poi.manually_closed = 0 AND poi.delivered_quantity < poi.quantity AND i.remove = 0");
+            $openStmt->execute([$selectedPoId]);
+            $openItemIds = [];
+            while ($oi = $openStmt->fetch()) {
+                $iid = intval($oi['item_id']);
+                $openItemIds[$iid] = true;
+                if (!isset($grouped[$iid])) {
+                    $grouped[$iid] = [
+                        'item_id' => $iid,
+                        'item_code' => $oi['item_code'],
+                        'item_description' => $oi['item_description'],
+                        'item_uom' => $oi['item_uom'] ?? 'PCS',
+                        'uom_conversion' => $oi['uom_conversion'] ? intval($oi['uom_conversion']) : null,
+                        'lots' => [],
+                    ];
+                }
+            }
+            $grouped = array_filter($grouped, function($gi) use ($openItemIds) {
+                return isset($openItemIds[intval($gi['item_id'])]);
+            });
         }
 
         $result = array_values($grouped);
@@ -2857,9 +3466,11 @@ class WarehouseModel extends BaseModel {
         unset($item);
 
         if ($selectedPoId !== null) {
-            $poiStmt = $conn->prepare("SELECT poi.item_id, poi.quantity, poi.delivered_quantity, i.uom_conversion
+            $poiStmt = $conn->prepare("SELECT poi.item_id, poi.quantity, poi.delivered_quantity, i.uom_conversion,
+                                              po.manually_closed AS po_manually_closed
                     FROM purchase_order_items poi
                     JOIN items i ON poi.item_id = i.item_id
+                    JOIN purchase_orders po ON poi.po_id = po.po_id
                     WHERE poi.po_id = ?");
             $poiStmt->execute([$selectedPoId]);
             $poiFulfillment = [];
@@ -2868,14 +3479,22 @@ class WarehouseModel extends BaseModel {
                     'quantity' => intval($row['quantity']),
                     'delivered_quantity' => intval($row['delivered_quantity']),
                     'uom_conversion' => $row['uom_conversion'] ? intval($row['uom_conversion']) : null,
+                    'po_manually_closed' => intval($row['po_manually_closed']),
                 ];
             }
+
+            // A PO item is visible only while it is open in the selected PO
+            // (not manually closed and not fully delivered). Open items are
+            // always listed — even if they currently have no available stock —
+            // so the user sees what the PO needs instead of an empty box.
+
             foreach ($result as &$item) {
                 $iid = intval($item['item_id']);
                 if (isset($poiFulfillment[$iid])) {
                     $item['po_quantity'] = $poiFulfillment[$iid]['quantity'];
                     $item['po_delivered'] = $poiFulfillment[$iid]['delivered_quantity'];
                     $item['po_uom_conversion'] = $poiFulfillment[$iid]['uom_conversion'];
+                    $item['po_manually_closed'] = $poiFulfillment[$iid]['po_manually_closed'];
                 }
             }
             unset($item);
@@ -2927,7 +3546,182 @@ class WarehouseModel extends BaseModel {
         return $produced;
     }
 
+    // ==================== LOT RECONCILIATION (invariant guard) ====================
+
+    /**
+     * Re-syncs one (item_id, lot_number) group so it can never drift from production
+     * history (the source of truth). Called after every mutation that touches lot
+     * quantities: production edit, hard delete, undo, and new production entries.
+     *
+     * Guarantees:
+     *  - exactly one holder row carries the group total (no quantity multiplication)
+     *  - duplicates referenced by deliveries/backloads are kept active with qty 0
+     *  - unreferenced duplicates are removed
+     *  - runs with row locks (FOR UPDATE) so concurrent saves cannot double-write
+     */
+    public function reconcileLotGroup($item_id, $lot_number, $conn = null) {
+        $owns = false;
+        if (!$conn) {
+            $conn = self::getConnection();
+            $owns = true;
+            $conn->beginTransaction();
+        }
+        try {
+            $item_id = (int)$item_id;
+            if (!$item_id || $lot_number === null || trim($lot_number) === '') {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Source of truth
+            $histStmt = $conn->prepare("SELECT COALESCE(SUM(added_quantity), 0) FROM production_history
+                WHERE `is_removed` = 0 AND item_id = :item_id AND lot_number = :lot_number");
+            $histStmt->execute(['item_id' => $item_id, 'lot_number' => $lot_number]);
+            $total = (int)$histStmt->fetchColumn();
+
+            // Lock the group rows
+            $rowsStmt = $conn->prepare("SELECT lot_id, quantity_produced FROM production_lots
+                WHERE lot_number = :lot_number AND `is_removed` = 0
+                AND (item_id = :item_id OR poi_id IN (SELECT poi_id FROM purchase_order_items WHERE item_id = :item_id2))
+                ORDER BY date_created DESC, lot_id DESC
+                FOR UPDATE");
+            $rowsStmt->execute(['lot_number' => $lot_number, 'item_id' => $item_id, 'item_id2' => $item_id]);
+            $rows = $rowsStmt->fetchAll();
+
+            if (empty($rows)) {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Already consistent
+            $currentTotal = array_sum(array_map(fn($r) => (int)$r['quantity_produced'], $rows));
+            if (count($rows) === 1 && $currentTotal === $total) {
+                if ($owns) $conn->commit();
+                return;
+            }
+
+            // Holder: prefer a row referenced by deliveries/backloads, else the newest
+            $holder = null;
+            foreach ($rows as $row) {
+                $lid = (int)$row['lot_id'];
+                $refStmt = $conn->prepare("SELECT
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
+                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
+                if ((int)$refStmt->fetchColumn() > 0) { $holder = $row; break; }
+            }
+            if ($holder === null) $holder = $rows[0];
+
+            $conn->prepare("UPDATE production_lots SET quantity_produced = :qty WHERE lot_id = :lot_id")
+                ->execute(['qty' => $total, 'lot_id' => $holder['lot_id']]);
+
+            foreach ($rows as $row) {
+                if ((int)$row['lot_id'] === (int)$holder['lot_id']) continue;
+                $lid = (int)$row['lot_id'];
+                $refStmt = $conn->prepare("SELECT
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_id = :l1 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM backloads WHERE lot_id = :l2 AND `remove` = 0) +
+                    (SELECT COUNT(*) FROM deliveries WHERE lot_items LIKE CONCAT('%\"lot_id\":', :l3, '\"') AND `remove` = 0) AS refs");
+                $refStmt->execute(['l1' => $lid, 'l2' => $lid, 'l3' => $lid]);
+                if ((int)$refStmt->fetchColumn() === 0) {
+                    $conn->prepare("DELETE FROM production_lots WHERE lot_id = :lot_id")
+                        ->execute(['lot_id' => $lid]);
+                } else {
+                    $conn->prepare("UPDATE production_lots SET quantity_produced = 0 WHERE lot_id = :lot_id")
+                        ->execute(['lot_id' => $lid]);
+                }
+            }
+
+            if ($owns) $conn->commit();
+        } catch (\Exception $e) {
+            if ($owns && $conn->inTransaction()) $conn->rollBack();
+            throw $e;
+        }
+    }
+
     // ==================== FG INVENTORY ====================
+
+    // Consolidated available lots for a single item (used by the Admin DR edit modal).
+    // Availability excludes the delivery being edited so the current lot can be re-picked.
+    public function getLotChoicesForDeliveryEdit($item_id, $delivery_id = null) {
+        $conn = self::getConnection();
+        $sql = "SELECT pl.lot_id, pl.lot_number, pl.pcs_per_case, pl.quantity_produced, pl.lot_date,
+                       COALESCE(i2.item_id, i.item_id) as item_id,
+                       COALESCE(i2.item_code, i.item_code) as item_code,
+                       COALESCE(i2.item_description, i.item_description) as item_description,
+                       i.uom_conversion
+                FROM production_lots pl
+                LEFT JOIN purchase_order_items poi ON pl.poi_id = poi.poi_id
+                LEFT JOIN items i ON pl.item_id = i.item_id
+                LEFT JOIN items i2 ON poi.item_id = i2.item_id
+                WHERE pl.`is_removed` = 0 AND COALESCE(i2.item_id, i.item_id) = :item_id";
+        $stmt = $conn->prepare($sql);
+        $stmt->execute(['item_id' => $item_id]);
+        $rows = $stmt->fetchAll();
+        if (empty($rows)) return [];
+
+        $groups = [];
+        foreach ($rows as $row) {
+            $key = $row['lot_number'];
+            if (!isset($groups[$key])) {
+                $groups[$key] = [
+                    'lot_id' => intval($row['lot_id']),
+                    'lot_ids' => [intval($row['lot_id'])],
+                    'item_id' => intval($row['item_id']),
+                    'item_code' => $row['item_code'],
+                    'item_description' => $row['item_description'],
+                    'lot_number' => $row['lot_number'],
+                    'pcs_per_case' => $row['pcs_per_case'] !== null ? intval($row['pcs_per_case']) : null,
+                    'uom_conversion' => $row['uom_conversion'] !== null ? intval($row['uom_conversion']) : null,
+                    'quantity_produced' => 0,
+                    'lot_date' => $row['lot_date'],
+                ];
+            }
+            $groups[$key]['quantity_produced'] += intval($row['quantity_produced']);
+            $groups[$key]['lot_ids'][] = intval($row['lot_id']);
+            if ($row['lot_date'] && ($groups[$key]['lot_date'] === null || strtotime($row['lot_date']) < strtotime($groups[$key]['lot_date']))) {
+                $groups[$key]['lot_date'] = $row['lot_date'];
+            }
+        }
+
+        // Consumption from OTHER deliveries keyed by (item_code, lot_number) — the
+        // immutable lot identity — so delivered counting cannot drift from lot_id churn
+        $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
+        $deliveredStmt->execute(['delivery_id' => $delivery_id ?: 0]);
+        $consumed = [];
+        while ($r = $deliveredStmt->fetch()) {
+            $items = json_decode($r['lot_items'], true);
+            if (!is_array($items)) continue;
+            foreach ($items as $li) {
+                $k = ($li['item_code'] ?? '') . '|' . ($li['lot_number'] ?? '');
+                $consumed[$k] = ($consumed[$k] ?? 0) + intval($li['qty'] ?? 0);
+            }
+        }
+
+        $blStmt = $conn->prepare("SELECT lot_id, SUM(quantity) q FROM backloads WHERE `remove` = 0 GROUP BY lot_id");
+        $blStmt->execute();
+        $backloaded = [];
+        while ($b = $blStmt->fetch()) $backloaded[intval($b['lot_id'])] = intval($b['q']);
+
+        $result = [];
+        foreach ($groups as $key => &$group) {
+            $consumedKey = ($group['item_code'] ?? '') . '|' . $group['lot_number'];
+            $consumedQty = $consumed[$consumedKey] ?? 0;
+            $backQty = 0;
+            foreach ($group['lot_ids'] as $lid) $backQty += $backloaded[$lid] ?? 0;
+            $group['quantity_delivered'] = $consumedQty;
+            $group['available_quantity'] = max(0, $group['quantity_produced'] - $consumedQty + $backQty);
+            $result[] = $group;
+        }
+        unset($group);
+
+        usort($result, function($a, $b) {
+            $d = strtotime($b['lot_date'] ?? '') <=> strtotime($a['lot_date'] ?? '');
+            return $d !== 0 ? $d : strcmp($a['lot_number'], $b['lot_number']);
+        });
+        return $result;
+    }
 
     public function getFGInventory($filters = []) {
         $conn = self::getConnection();
@@ -3002,7 +3796,7 @@ class WarehouseModel extends BaseModel {
         $conn = self::getConnection();
 
         $sql = "SELECT pl.lot_id, pl.lot_number, pl.pcs_per_case, pl.quantity_produced,
-                       pl.lot_date, pl.created_by, pl.item_id,
+                       pl.lot_date, pl.created_by, pl.item_id, pl.date_created,
                        u.full_name as created_by_name
                 FROM production_lots pl
                 LEFT JOIN users u ON pl.created_by = u.user_id
@@ -3022,16 +3816,50 @@ class WarehouseModel extends BaseModel {
             $allBackloaded[intval($bl['lot_id'])] = intval($bl['total_backloaded']);
         }
 
-        foreach ($lots as &$lot) {
-            $lid = intval($lot['lot_id']);
-            $delivered = $allDelivered[$lid] ?? 0;
-            $backloaded = $allBackloaded[$lid] ?? 0;
+        // Consolidate to one row per (lot_number, pcs_per_case): same lot with the same case
+        // packing is a single entry; different packings (e.g. 24 pcs/cs) stay separate
+        $perLotQty = [];
+        foreach ($lots as $lot) {
+            $key = $lot['lot_number'] . '|' . ($lot['pcs_per_case'] ?? 'NULL');
+            if (!isset($perLotQty[$key])) $perLotQty[$key] = 0;
+            $perLotQty[$key] += intval($lot['quantity_produced']);
+        }
+
+        $merged = [];
+        foreach ($lots as $lot) {
+            $key = $lot['lot_number'] . '|' . ($lot['pcs_per_case'] ?? 'NULL');
+            if (isset($merged[$key])) {
+                $g = &$merged[$key];
+                $g['lot_ids'][] = intval($lot['lot_id']);
+                if (strtotime($lot['lot_date'] ?? '') < strtotime($g['lot_date'] ?? '')) {
+                    $g['lot_date'] = $lot['lot_date'];
+                    $g['created_by'] = $lot['created_by'];
+                    $g['created_by_name'] = $lot['created_by_name'];
+                }
+                continue;
+            }
+            $lot['lot_ids'] = [intval($lot['lot_id'])];
+            $lot['quantity_produced'] = $perLotQty[$key];
+            $merged[$key] = $lot;
+        }
+        unset($g);
+
+        $result = array_values($merged);
+        foreach ($result as &$lot) {
+            $delivered = 0;
+            $backloaded = 0;
+            foreach ($lot['lot_ids'] as $lid) {
+                $delivered += $allDelivered[$lid] ?? 0;
+                $backloaded += $allBackloaded[$lid] ?? 0;
+            }
             $lot['quantity_delivered'] = $delivered;
             $lot['available_balance'] = max(0, intval($lot['quantity_produced']) - $delivered + $backloaded);
+            // representative physical lot row for consuming deliveries
+            $lot['lot_id'] = $lot['lot_ids'][0];
         }
         unset($lot);
 
-        return $lots;
+        return $result;
     }
 
 public function searchItems($query) {

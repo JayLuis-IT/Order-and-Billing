@@ -64,8 +64,9 @@
                                     $itemPercent = $itemQty > 0 ? min(100, round(($itemDelivered / $itemQty) * 100)) : 0;
                                     $itemRemaining = max(0, $itemQty - $itemDelivered);
                                 ?>
+                                    <?php $itemClosed = !empty($po['manually_closed']) || !empty($item['manually_closed']) || ($itemDelivered >= $itemQty && $itemQty > 0); ?>
                                     <?= $idx > 0 ? '<hr class="my-1 border-secondary">' : '' ?>
-                                    <div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:10px"><div class="progress-bar <?= $itemDelivered >= $itemQty ? 'bg-success' : 'bg-warning' ?>" style="width:<?= $itemPercent ?>%"></div></div><small class="text-nowrap"><?= $itemDelivered ?>/<?= $itemQty ?> pcs</small><span class="badge <?= $itemDelivered >= $itemQty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary') ?> text-nowrap"><?= $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $itemQty ? 'Fully Delivered' : 'Partial (' . $itemRemaining . ' left)') ?></span></div>
+                                    <div class="d-flex align-items-center gap-2"><div class="progress flex-grow-1" style="height:10px" title="Delivered <?= $itemDelivered ?> of <?= $itemQty ?> pcs<?= (!$itemClosed && $itemDelivered > 0) ? ' — Partial (' . $itemRemaining . ' left)' : '' ?>"><div class="progress-bar <?= $itemClosed ? 'bg-success' : 'bg-warning' ?>" style="width:<?= $itemPercent ?>%"></div></div><small class="text-nowrap"><?= $itemDelivered ?>/<?= $itemQty ?> pcs</small><span class="badge <?= $itemClosed ? 'bg-success' : 'bg-primary' ?> text-nowrap"><?= $itemClosed ? 'Closed' : 'Open' ?></span></div>
                                 <?php endforeach; ?>
                             <?php else: ?>
                                 <small class="text-muted">-</small>
