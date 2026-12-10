@@ -52,17 +52,20 @@
                                 $qty = $item['quantity'] ?? 0;
                                 $itemDelivered = intval($item['delivered_quantity'] ?? 0);
                                 $itemPercent = $qty > 0 ? min(100, round(($itemDelivered / $qty) * 100)) : 0;
-                                $statusLabel = $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $qty ? 'Fully Delivered' : 'Partial (' . ($qty - $itemDelivered) . ' left)');
-                                $statusClass = $itemDelivered >= $qty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary');
+                                $itemClosed = !empty($po['manually_closed']) || !empty($item['manually_closed']) || ($itemDelivered >= $qty && $qty > 0);
+                                $progressTitle = 'Delivered ' . $itemDelivered . ' of ' . $qty . ' pcs';
+                                if (!$itemClosed && $itemDelivered > 0) {
+                                    $progressTitle .= ' — Partial (' . ($qty - $itemDelivered) . ' left)';
+                                }
                                 $isExcess = $itemProduced > $qty;
                             ?>
                                 <?= $idx > 0 ? '<hr class="my-1 border-secondary">' : '' ?>
                                 <div class="d-flex align-items-center">
-                                    <div class="progress flex-grow-1 me-2" style="height: 12px; width: 50px;">
-                                        <div class="progress-bar <?= $itemDelivered >= $qty ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $itemPercent ?>%"></div>
+                                    <div class="progress flex-grow-1 me-2" style="height: 12px; width: 50px;" title="<?= htmlspecialchars($progressTitle) ?>">
+                                        <div class="progress-bar <?= $itemClosed ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $itemPercent ?>%"></div>
                                     </div>
                                     <small class="text-muted text-nowrap"><?= $itemDelivered ?>/<?= $qty ?> pcs</small>
-                                    <span class="badge <?= $statusClass ?> text-nowrap"><?= $statusLabel ?></span>
+                                    <span class="badge <?= $itemClosed ? 'bg-success' : 'bg-primary' ?> text-nowrap"><?= $itemClosed ? 'Closed' : 'Open' ?></span>
                                 </div>
                             <?php endforeach; ?>
                         <?php else: ?>
@@ -229,7 +232,8 @@ function viewPODetails(poId) {
                     const itemDelivered = item.delivered_quantity || 0;
                     const remaining = Math.max(0, qty - itemDelivered);
                     const itemPercent = qty > 0 ? Math.min(100, Math.round((itemDelivered / qty) * 100)) : 0;
-                    const barClass = itemPercent >= 100 ? 'bg-success' : 'bg-warning';
+                    const itemClosed = parseInt(po.manually_closed) === 1 || parseInt(item.manually_closed) === 1 || (qty > 0 && itemDelivered >= qty);
+                    const barClass = itemClosed ? 'bg-success' : 'bg-warning';
                     const barWidth = Math.min(itemPercent, 100);
                     var conv = item.uom_conversion || null;
                     var deliveredText = itemDelivered + ' PCS' + (conv ? ' / ' + Math.floor(itemDelivered / conv) + ' CS' : '');
@@ -244,10 +248,11 @@ function viewPODetails(poId) {
                                     <div class="progress-bar ${barClass}" style="width: ${barWidth}%"></div>
                                 </div>
                                 <small class="text-muted">${itemDelivered}/${qty} pcs</small>
+                                <span class="badge ${itemClosed ? 'bg-success' : 'bg-primary'} ms-2 text-nowrap">${itemClosed ? 'Closed' : 'Open'}</span>
                             </div>
                         </td>
                         <td><small class="text-muted">${deliveredText}</small></td>
-                        <td><small class="badge ${remaining <= 0 ? 'bg-success' : 'bg-warning'}">${remaining}</small></td>
+                        <td><small class="badge ${remaining <= 0 ? 'bg-success' : 'bg-warning'}">${remaining} pcs</small></td>
                     </tr>`;
                 });
             } else {

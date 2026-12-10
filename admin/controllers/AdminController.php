@@ -740,6 +740,28 @@ public function reopenPOItem() {
     exit;
 }
 
+public function deletePO() {
+    if (($_SESSION['department'] ?? '') !== 'admin') {
+        header('Location: ?controller=admin&action=purchaseOrders');
+        exit;
+    }
+    $poId = intval($_GET['id'] ?? 0);
+    if ($poId <= 0) {
+        $_SESSION['error'] = 'Invalid purchase order';
+        header('Location: ?controller=admin&action=purchaseOrders');
+        exit;
+    }
+    $result = $this->warehouseModel->deletePurchaseOrder($poId);
+    if ($result['success']) {
+        AuditModel::log($_SESSION['user_id'], 'DELETE', 'admin', 'Deleted purchase order #' . $poId, null, ['po_id' => $poId], 'purchase_order', $poId);
+        $_SESSION['success'] = 'Purchase order deleted successfully';
+    } else {
+        $_SESSION['error'] = $result['error'] ?? 'Failed to delete purchase order';
+    }
+    header('Location: ?controller=admin&action=purchaseOrders');
+    exit;
+}
+
 public function delivered() {
     $search = $_GET['search'] ?? '';
     $filterCustomer = $_GET['filter_customer'] ?? '';
@@ -996,7 +1018,7 @@ public function updateDelivery() {
         exit;
     }
 
-public function resolveDeliveryReport() {
+    public function resolveDeliveryReport() {
     header('Content-Type: application/json');
     try {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -1417,35 +1439,22 @@ public function deleteProductionHistory() {
             ['value' => 'Customer', 'style' => 2],
             ['value' => 'DR Date', 'style' => 2],
             ['value' => 'DR Number', 'style' => 2],
+            ['value' => 'Item Code', 'style' => 2],
             ['value' => 'Item Name', 'style' => 2],
-            ['value' => 'Qty Delivered', 'style' => 2],
-            ['value' => '', 'style' => 2],
+            ['value' => 'Qty Delivered (Case)', 'style' => 2],
             ['value' => 'Lot Number', 'style' => 2],
             ['value' => 'Multiplier (PCS to CS)', 'style' => 2],
         ], 2);
-        $xlsx->addRow([
-            ['value' => '', 'style' => 2],
-            ['value' => '', 'style' => 2],
-            ['value' => '', 'style' => 2],
-            ['value' => '', 'style' => 2],
-            ['value' => '', 'style' => 2],
-            ['value' => 'PCS', 'style' => 2], ['value' => 'CS', 'style' => 2],
-            ['value' => '', 'style' => 2],
-            ['value' => '', 'style' => 2],
-        ], 2);
-        foreach (['A', 'B', 'C', 'D', 'E', 'H', 'I'] as $col) {
-            $xlsx->addMerge($col, 2, $col, 3);
-        }
-        $xlsx->addMerge('F', 2, 'G', 2);
-        $headerRow = 3;
-        $xlsx->setAutoFilter('A', $headerRow, 'I', $headerRow);
+        $headerRow = 2;
+        $xlsx->setAutoFilter('A', $headerRow, 'H', $headerRow);
         $rowNum = 0;
         foreach ($deliveries as $d) {
             $lotItems = json_decode($d['lot_items'] ?? '[]', true);
             if (!is_array($lotItems) || count($lotItems) === 0) {
                 $lotItems = [[
                     'item_description' => $d['item_description'] ?? 'Unknown',
-                    'lot_number' => $d['lot_number'] ?? 'â€”',
+                    'item_code' => $d['item_code'] ?? '',
+                    'lot_number' => $d['lot_number'] ?? '—',
                     'qty' => $d['delivery_quantity'] ?? 0,
                     'actual_uom_conversion' => $d['actual_uom_conversion'] ?? null,
                     'uom_conversion' => $d['uom_conversion'] ?? null,
@@ -1463,8 +1472,9 @@ public function deleteProductionHistory() {
                     $d['customer_name'] ?? '',
                     !empty($d['delivery_date']) ? date('Y-m-d', strtotime($d['delivery_date'])) : '',
                     $d['dr_number'] ?? '',
+                    $li['item_code'] ?? '',
                     $li['item_description'] ?? '',
-                    $qty . ' pcs', $qtyCs . ' cs',
+                    $qtyCs,
                     $li['lot_number'] ?? '',
                     $multiplier
                 ]);
@@ -1509,6 +1519,7 @@ public function deleteProductionHistory() {
                 str_contains(strtolower($i['customer_name'] ?? ''), $searchLower)
                 || str_contains(strtolower($i['customer_po_number'] ?? ''), $searchLower)
                 || str_contains(strtolower($i['item_description'] ?? ''), $searchLower)
+                || str_contains(strtolower($i['item_code'] ?? ''), $searchLower)
             );
         }
         if ($filterPo !== '') {
@@ -1522,9 +1533,9 @@ public function deleteProductionHistory() {
                 $p = intval($i['produced_quantity']);
                 $d = intval($i['delivered_quantity']);
                 $q = intval($i['po_qty']);
-                if ($filterStatus === 'completed') return $d >= $q;
-                if ($filterStatus === 'in-progress') return $p > 0 && ($p < $q || $d < $q);
-                if ($filterStatus === 'pending') return $p === 0;
+                $isClosed = ($d >= $q && $q > 0) || intval($i['manually_closed'] ?? 0) === 1 || intval($i['po_manually_closed'] ?? 0) === 1;
+                if ($filterStatus === 'closed') return $isClosed;
+                if ($filterStatus === 'open') return !$isClosed;
                 return true;
             });
         }
@@ -1571,6 +1582,7 @@ public function deleteProductionHistory() {
             'customer' => 'Customer',
             'po_number' => 'PO#',
             'po_date' => 'PO Date',
+            'item_code' => 'Item Code',
             'item' => 'Item Name',
             'order_qty' => 'Order Qty',
             'delivered_qty' => 'Delivered Qty',
@@ -1595,20 +1607,17 @@ public function deleteProductionHistory() {
 
             $itemManuallyClosed = intval($item['manually_closed'] ?? 0) === 1;
             $poManuallyClosed = intval($item['po_manually_closed'] ?? 0) === 1;
-            if ($deliveredPcs >= $orderedPcs) {
+            if ($deliveredPcs >= $orderedPcs || $itemManuallyClosed || $poManuallyClosed) {
                 $status = 'Closed';
-            } elseif ($itemManuallyClosed || $poManuallyClosed) {
-                $status = 'Manually Closed';
-            } elseif ($deliveredPcs > 0) {
-                $status = 'Partial';
             } else {
-                $status = 'Pending';
+                $status = 'Open';
             }
 
             $values = [
                 'customer' => $item['customer_name'] ?? '',
                 'po_number' => $item['customer_po_number'] ?? '',
                 'po_date' => $item['po_date'] ? date('Y-m-d', strtotime($item['po_date'])) : '',
+                'item_code' => $item['item_code'] ?? '',
                 'item' => $item['item_description'] ?? '',
                 'order_qty' => [$orderedPcs, $orderedCs],
                 'delivered_qty' => [$deliveredPcs, $deliveredCs],
@@ -1620,8 +1629,8 @@ public function deleteProductionHistory() {
 
         // --- Sorting ---
         $sort = $_GET['sort'] ?? 'customer';
-        if (!in_array($sort, ['customer', 'po_number', 'po_date', 'item', 'status'])) $sort = 'customer';
-        $statusRank = ['Pending' => 0, 'Partial' => 1, 'Closed' => 2, 'Manually Closed' => 3];
+        if (!in_array($sort, ['customer', 'po_number', 'po_date', 'item', 'item_code', 'status'])) $sort = 'customer';
+        $statusRank = ['Open' => 0, 'Closed' => 1];
         usort($rows, function($a, $b) use ($sort, $statusRank) {
             $av = $a[$sort];
             $bv = $b[$sort];
@@ -1634,7 +1643,7 @@ public function deleteProductionHistory() {
 
         // --- Header (two-row grouped layout when any qty pair is selected) ---
         $hasPairs = count(array_intersect(['order_qty', 'delivered_qty', 'balance_qty'], $cols)) > 0;
-        $simpleKeys = ['customer', 'po_number', 'po_date', 'item', 'status'];
+        $simpleKeys = ['customer', 'po_number', 'po_date', 'item', 'item_code', 'status'];
         $pairKeys = ['order_qty', 'delivered_qty', 'balance_qty'];
 
         $colLetter = function($n) {
@@ -1655,19 +1664,16 @@ public function deleteProductionHistory() {
             $headerRow1 = [];
             $headerRow2 = [];
             $colIdx = 0;
-            $merges = [];
             foreach ($cols as $col) {
                 if (in_array($col, $simpleKeys)) {
                     $headerRow1[] = ['value' => $colLabels[$col], 'style' => 2];
                     $headerRow2[] = ['value' => '', 'style' => 2];
-                    $merges[] = [$colLetter($colIdx), $colLetter($colIdx)];
                     $colIdx++;
                 } else {
                     $headerRow1[] = ['value' => $colLabels[$col], 'style' => 2];
                     $headerRow1[] = ['value' => '', 'style' => 2];
                     $headerRow2[] = ['value' => 'PCS', 'style' => 2];
                     $headerRow2[] = ['value' => 'CS', 'style' => 2];
-                    $merges[] = [$colLetter($colIdx), $colLetter($colIdx + 1)];
                     $colIdx += 2;
                 }
             }

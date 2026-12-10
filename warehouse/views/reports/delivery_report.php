@@ -154,8 +154,8 @@
                                         <td rowspan="<?= $totalLotRows ?>" class="align-middle"><?= htmlspecialchars($d['customer_po_number'] ?? '') ?></td>
                                     <?php endif; ?>
                                     <?php if ($idx === 0): ?>
-                                        <td rowspan="<?= $itemRowCount ?>" class="align-middle fw-semibold"><?= htmlspecialchars($itemName) ?></td>
                                         <td rowspan="<?= $itemRowCount ?>" class="align-middle"><?= htmlspecialchars($group['code']) ?></td>
+                                        <td rowspan="<?= $itemRowCount ?>" class="align-middle fw-semibold"><?= htmlspecialchars($itemName) ?></td>
                                     <?php endif; ?>
                                     <td><?= $lotNo ?></td>
                                     <td class="fw-bold"><?= number_format($qty) ?></td>
@@ -331,7 +331,8 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!is_array($lotItems) || count($lotItems) === 0) {
             $lotItems = [[
                 'item_description' => $d['item_description'] ?? 'Unknown',
-                'lot_number' => $d['lot_number'] ?? '—',
+                'item_code' => $d['item_code'] ?? '',
+                'lot_number' => $d['lot_number'] ?? '�?"',
                 'actual_uom_conversion' => $d['actual_uom_conversion'] ?? null,
                 'uom_conversion' => $d['uom_conversion'] ?? null,
             ]];
@@ -344,6 +345,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 'customer' => $d['customer_name'] ?? '',
                 'dr_date' => !empty($d['delivery_date']) ? date('Y-m-d', strtotime($d['delivery_date'])) : '',
                 'dr_number' => $d['dr_number'] ?? '',
+                'item_code' => $li['item_code'] ?? '',
                 'item' => $li['item_description'] ?? '',
                 'qty' => intval($li['qty'] ?? 0),
                 'lot' => $li['lot_number'] ?? '',
@@ -354,8 +356,8 @@ document.addEventListener('DOMContentLoaded', function() {
     }, $deliveries)) : []) ?>;
 });
 
-var drExportCols = ['si_number', 'customer', 'dr_date', 'dr_number', 'item', 'qty', 'lot', 'multiplier'];
-var drExportLabels = { si_number: 'SI Number', customer: 'Customer', dr_date: 'DR Date', dr_number: 'DR Number', item: 'Item Name', lot: 'Lot Number', multiplier: 'Multiplier (PCS to CS)' };
+var drExportCols = ['si_number', 'customer', 'dr_date', 'dr_number', 'item_code', 'item', 'qty', 'lot', 'multiplier'];
+var drExportLabels = { si_number: 'SI Number', customer: 'Customer', dr_date: 'DR Date', dr_number: 'DR Number', item_code: 'Item Code', item: 'Item Name', lot: 'Lot Number', multiplier: 'Multiplier (PCS to CS)' };
 
 
 </script>
@@ -399,13 +401,12 @@ document.addEventListener('DOMContentLoaded', function() {
         var r1 = '<tr>', r2 = '<tr>';
         drExportCols.forEach(function(c) {
             if (c === 'qty') {
-                r1 += '<th colspan="2" class="text-center">Qty Delivered</th>';
-                r2 += '<th class="text-center">PCS</th><th class="text-center">CS</th>';
+                r1 += '<th rowspan="2" class="align-middle text-center">Qty Delivered (Case)</th>';
             } else {
                 r1 += '<th rowspan="2" class="align-middle">' + drExportLabels[c] + '</th>';
             }
         });
-        head.innerHTML = r1 + '</tr>' + r2 + '</tr>';
+        head.innerHTML = r1 + '</tr>';
         var exportRows = window.exportRowsData || [];
         document.getElementById('drExportPreviewCount').textContent = exportRows.length + ' rows';
         var shown = exportRows;
@@ -415,7 +416,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (c === 'qty') {
                     var mult = parseInt(r.multiplier) || 0;
                     var cs = mult > 0 ? Math.floor(r.qty / mult) : r.qty;
-                    return '<td>' + esc(String(r.qty)) + ' pcs</td><td>' + esc(String(cs)) + ' cs</td>';
+                    return '<td>' + esc(String(cs)) + '</td>';
                 }
                 return '<td>' + esc(String(r[c])) + '</td>';
             }).join('') + '</tr>';

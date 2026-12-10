@@ -7,7 +7,7 @@
             <input type="hidden" name="controller" value="admin">
             <input type="hidden" name="action" value="reports">
             <input type="hidden" name="week_offset" value="<?= $weekOffset ?? 0 ?>">
-            <select name="customer_id" class="form-select form-select-sm filter-select" style="width:220px" onchange="this.form.submit()">
+            <select name="customer_id" class="form-select form-select-sm" style="width:220px" onchange="this.form.submit()">
                 <option value="">All Customers</option>
                 <?php foreach (($customers ?? []) as $c): ?>
                     <option value="<?= $c['customer_id'] ?>" <?= ($selectedCustomer ?? '') == $c['customer_id'] ? 'selected' : '' ?>><?= htmlspecialchars($c['customer_name']) ?></option>
@@ -116,20 +116,17 @@
 <?php
 $poItems = $poItemSummary ?? [];
 $totalItems = count($poItems);
-$completedCount = 0;
-$inProgressCount = 0;
-$pendingCount = 0;
+$closedCount = 0;
+$openCount = 0;
 $poNumbers = [];
 $itemNames = [];
 foreach ($poItems as $item) {
     $delivered = intval($item['delivered_quantity']);
     $ordered = intval($item['po_qty']);
-    if ($delivered >= $ordered) {
-        $completedCount++;
-    } elseif ($delivered > 0) {
-        $inProgressCount++;
+    if ($delivered >= $ordered && $ordered > 0 || intval($item['manually_closed'] ?? 0) === 1 || intval($item['po_manually_closed'] ?? 0) === 1) {
+        $closedCount++;
     } else {
-        $pendingCount++;
+        $openCount++;
     }
     $poNumbers[$item['customer_po_number']] = $item['customer_po_number'];
     $itemNames[$item['item_description']] = $item['item_description'];
@@ -152,6 +149,7 @@ if ($filterSearch !== '') {
         str_contains(strtolower($i['customer_name'] ?? ''), $searchLower)
         || str_contains(strtolower($i['customer_po_number'] ?? ''), $searchLower)
         || str_contains(strtolower($i['item_description'] ?? ''), $searchLower)
+        || str_contains(strtolower($i['item_code'] ?? ''), $searchLower)
     );
 }
 if ($filterPo !== '') {
@@ -164,9 +162,9 @@ if ($filterStatus !== '') {
     $filteredItems = array_filter($filteredItems, function($i) use ($filterStatus) {
         $d = intval($i['delivered_quantity']);
         $q = intval($i['po_qty']);
-        if ($filterStatus === 'completed') return $p >= $q && $d >= $q;
-        if ($filterStatus === 'in-progress') return $d > 0 && $d < $q;
-        if ($filterStatus === 'pending') return $d === 0;
+        $isClosed = ($d >= $q && $q > 0) || intval($i['manually_closed'] ?? 0) === 1 || intval($i['po_manually_closed'] ?? 0) === 1;
+        if ($filterStatus === 'closed') return $isClosed;
+        if ($filterStatus === 'open') return !$isClosed;
         return true;
     });
 }
@@ -222,18 +220,28 @@ if (!empty($_GET['lot_item_id'])) $baseUrl .= '&lot_item_id=' . urlencode($_GET[
             <?php endif; ?>
             <?php if (!empty($_GET['lot_item_id'])): ?><input type="hidden" name="lot_item_id" value="<?= htmlspecialchars($_GET['lot_item_id']) ?>"><?php endif; ?>
             <input type="text" name="search" class="form-control form-control-sm" placeholder="Search customer, PO, item..." value="<?= htmlspecialchars($filterSearch) ?>" style="width: 220px;">
-            <select name="po_filter" class="form-select form-select-sm filter-select" id="poFilterSelect" style="width:200px;">
+            <select name="po_filter" class="form-select form-select-sm d-none" id="poFilterSelect">
                 <option value="">All PO Numbers</option>
                 <?php foreach ($poNumbers as $po): ?>
                     <option value="<?= htmlspecialchars(strtolower($po)) ?>" <?= $filterPo === strtolower($po) ? 'selected' : '' ?>><?= htmlspecialchars($po) ?></option>
                 <?php endforeach; ?>
             </select>
-            <select name="item_filter" class="form-select form-select-sm filter-select" id="itemFilterSelect" style="width:200px;">
+            <div class="searchable-wrap" style="width:200px;">
+                <input type="text" class="form-control form-control-sm searchable-input" placeholder="Search PO number..." autocomplete="off" id="poFilterInput">
+                <i class="bi bi-chevron-down searchable-arrow"></i>
+                <ul class="searchable-list" id="poFilterList"></ul>
+            </div>
+            <select name="item_filter" class="form-select form-select-sm d-none" id="itemFilterSelect">
                 <option value="">All Items</option>
                 <?php foreach ($itemNames as $itemName): ?>
                     <option value="<?= htmlspecialchars(strtolower($itemName)) ?>" <?= $filterItem === strtolower($itemName) ? 'selected' : '' ?>><?= htmlspecialchars($itemName) ?></option>
                 <?php endforeach; ?>
             </select>
+            <div class="searchable-wrap" style="width:200px;">
+                <input type="text" class="form-control form-control-sm searchable-input" placeholder="Search item..." autocomplete="off" id="itemFilterInput">
+                <i class="bi bi-chevron-down searchable-arrow"></i>
+                <ul class="searchable-list" id="itemFilterList"></ul>
+            </div>
             <div style="position:relative; width:200px;">
                 <input type="text" id="poDateRange" class="form-control form-control-sm" placeholder="Select Date Range" readonly style="width:100%; background-color:#fff; cursor:pointer;" title="Click to select PO date range" value="<?= htmlspecialchars(($filterDateFrom !== '' ? date('m/d/Y', strtotime($filterDateFrom)) : '') . ($filterDateTo !== '' ? ' - ' . date('m/d/Y', strtotime($filterDateTo)) : '')) ?>">
                 <input type="date" name="date_from" id="poDateFrom" value="<?= htmlspecialchars($filterDateFrom) ?>" style="position:absolute; top:0; left:0; width:100%; height:100%; opacity:0; pointer-events:none; border:0; z-index:-1;">
@@ -251,11 +259,10 @@ if (!empty($_GET['lot_item_id'])) $baseUrl .= '&lot_item_id=' . urlencode($_GET[
                     <div id="calHint" class="text-center mt-2" style="font-size:.78rem; color:#8a6d00; background:#fff8dc; border-radius:6px; padding:4px 6px;">Select the starting date</div>
                 </div>
             </div>
-            <select name="status_filter" class="form-select form-select-sm filter-select" style="width: 160px;" onchange="document.getElementById('poFilterForm').submit()">
+            <select name="status_filter" class="form-select form-select-sm" style="width: 160px;" onchange="document.getElementById('poFilterForm').submit()">
                 <option value="">All Status</option>
-                <option value="completed" <?= $filterStatus === 'completed' ? 'selected' : '' ?>>Completed</option>
-                <option value="in-progress" <?= $filterStatus === 'in-progress' ? 'selected' : '' ?>>In Progress</option>
-                <option value="pending" <?= $filterStatus === 'pending' ? 'selected' : '' ?>>Pending</option>
+                <option value="open" <?= $filterStatus === 'open' ? 'selected' : '' ?>>Open</option>
+                <option value="closed" <?= $filterStatus === 'closed' ? 'selected' : '' ?>>Closed</option>
             </select>
         </form>
         </div>
@@ -273,24 +280,16 @@ if (!empty($_GET['lot_item_id'])) $baseUrl .= '&lot_item_id=' . urlencode($_GET[
             <div class="col-md-3">
                 <div class="card text-center border-success">
                     <div class="card-body py-2">
-                        <div class="text-success fs-4 fw-bold"><?= $completedCount ?></div>
-                        <small class="text-muted">Completed</small>
+                        <div class="text-success fs-4 fw-bold"><?= $closedCount ?></div>
+                        <small class="text-muted">Closed</small>
                     </div>
                 </div>
             </div>
             <div class="col-md-3">
-                <div class="card text-center border-warning">
+                <div class="card text-center border-primary">
                     <div class="card-body py-2">
-                        <div class="text-warning fs-4 fw-bold"><?= $inProgressCount ?></div>
-                        <small class="text-muted">In Progress</small>
-                    </div>
-                </div>
-            </div>
-            <div class="col-md-3">
-                <div class="card text-center border-secondary">
-                    <div class="card-body py-2">
-                        <div class="text-secondary fs-4 fw-bold"><?= $pendingCount ?></div>
-                        <small class="text-muted">Pending</small>
+                        <div class="text-primary fs-4 fw-bold"><?= $openCount ?></div>
+                        <small class="text-muted">Open</small>
                     </div>
                 </div>
             </div>
@@ -303,6 +302,7 @@ if (!empty($_GET['lot_item_id'])) $baseUrl .= '&lot_item_id=' . urlencode($_GET[
                         <th>Customer</th>
                         <th>PO Number</th>
                         <th>PO Date</th>
+                        <th>Item Code</th>
                         <th>Item</th>
                         <th class="text-end">PO Qty</th>
                         <th class="text-end">Delivered</th>
@@ -319,21 +319,19 @@ if (!empty($_GET['lot_item_id'])) $baseUrl .= '&lot_item_id=' . urlencode($_GET[
                             $delivered = intval($item['delivered_quantity']);
                             $balance = $ordered - $delivered;
                             $uomConv = intval($item['uom_conversion'] ?? 0);
-                            if ($delivered >= $ordered) {
-                                $status = 'Completed';
+                            if (($delivered >= $ordered && $ordered > 0) || intval($item['manually_closed'] ?? 0) === 1 || intval($item['po_manually_closed'] ?? 0) === 1) {
+                                $status = 'Closed';
                                 $badgeClass = 'bg-success';
-                            } elseif ($delivered > 0) {
-                                $status = 'In Progress';
-                                $badgeClass = 'bg-warning text-dark';
                             } else {
-                                $status = 'Pending';
-                                $badgeClass = 'bg-secondary';
+                                $status = 'Open';
+                                $badgeClass = 'bg-primary';
                             }
                         ?>
                             <tr>
                                 <td><?= htmlspecialchars($item['customer_name']) ?></td>
                                 <td><?= htmlspecialchars($item['customer_po_number']) ?></td>
                                 <td><?= !empty($item['po_date']) ? date('Y-m-d', strtotime($item['po_date'])) : '' ?></td>
+                                <td><?= htmlspecialchars($item['item_code'] ?? '') ?></td>
                                 <td><?= htmlspecialchars($item['item_description']) ?></td>
                                 <td class="text-end"><?= number_format($ordered) ?><?php if ($uomConv > 0): ?> <small class="text-muted">/ <?= number_format(intval($ordered / $uomConv)) ?> cs</small><?php endif; ?></td>
                                 <td class="text-end"><?= number_format($delivered) ?><?php if ($uomConv > 0): ?> <small class="text-muted">/ <?= number_format(intval($delivered / $uomConv)) ?> cs</small><?php endif; ?></td>
@@ -402,12 +400,17 @@ $pageLotData = array_slice($lotData, $lotOffset, $lotPageSize);
             <?php if (!empty($_GET['item_filter'])): ?><input type="hidden" name="item_filter" value="<?= htmlspecialchars($_GET['item_filter']) ?>"><?php endif; ?>
             <?php if (!empty($_GET['status_filter'])): ?><input type="hidden" name="status_filter" value="<?= htmlspecialchars($_GET['status_filter']) ?>"><?php endif; ?>
             <label class="text-muted small mb-0">Select Item:</label>
-            <select name="lot_item_id" class="form-select form-select-sm filter-select" id="lotItemSelect" style="width:350px;">
+            <select name="lot_item_id" class="form-select form-select-sm d-none" id="lotItemSelect">
                 <option value="">-- Choose an item --</option>
                 <?php foreach ($lotItems as $li): ?>
                     <option value="<?= $li['item_id'] ?>" <?= ($selectedLotItem ?? '') == $li['item_id'] ? 'selected' : '' ?>><?= htmlspecialchars($li['item_description']) ?></option>
                 <?php endforeach; ?>
             </select>
+            <div class="searchable-wrap" style="width:350px;">
+                <input type="text" class="form-control form-control-sm searchable-input" placeholder="Type to search item..." autocomplete="off" id="lotItemInput">
+                <i class="bi bi-chevron-down searchable-arrow"></i>
+                <ul class="searchable-list" id="lotItemList"></ul>
+            </div>
         </form>
         <a href="?<?= http_build_query(array_filter(['controller' => 'admin', 'action' => 'exportReports', 'customer_id' => $selectedCustomer ?? '', 'sheet' => 'stock', 'lot_item_id' => $selectedLotItem ?? ''])) ?>" class="btn btn-sm btn-success"><i class="bi bi-file-earmark-excel me-1"></i>Export Excel</a>
     </div>
@@ -475,25 +478,76 @@ $pageLotData = array_slice($lotData, $lotOffset, $lotPageSize);
 
 <script src="public/js/chart.min.js"></script>
 <script>
-document.addEventListener('DOMContentLoaded', function() {
-    var poSel = document.getElementById('poFilterSelect');
-    var itemSel = document.getElementById('itemFilterSelect');
-    var lotSel = document.getElementById('lotItemSelect');
-    if (poSel) poSel.addEventListener('change', function() {
-        document.getElementById('poFilterForm').submit();
-    });
-    if (itemSel) itemSel.addEventListener('change', function() {
-        document.getElementById('poFilterForm').submit();
-    });
-    if (lotSel) lotSel.addEventListener('change', function() {
-        var f = document.getElementById('lotFilterForm');
-        var p = new URLSearchParams(new FormData(f));
-        p.set('controller', 'admin');
-        p.set('action', 'reports');
-        p.set('lot_item_id', lotSel.value);
-        window.location = '?' + p.toString() + '#stock-on-hand';
+function initSearchable(inputId, listId, selectId, formSubmit, allLabel) {
+    var input = document.getElementById(inputId);
+    var list = document.getElementById(listId);
+    var select = document.getElementById(selectId);
+    if (!input || !list || !select) return;
+
+    function rebuildList() {
+        list.innerHTML = '';
+        if (allLabel) {
+            var allLi = document.createElement('li');
+            allLi.textContent = allLabel;
+            allLi.dataset.value = '';
+            if (!select.value) allLi.classList.add('active');
+            list.appendChild(allLi);
+        }
+        Array.from(select.options).forEach(function(opt) {
+            if (!opt.value) return;
+            var li = document.createElement('li');
+            li.textContent = opt.textContent;
+            li.dataset.value = opt.value;
+            if (opt.value === select.value) li.classList.add('active');
+            list.appendChild(li);
+        });
+    }
+
+    rebuildList();
+
+    input.value = select.options[select.selectedIndex] && select.value ? select.options[select.selectedIndex].textContent : (allLabel || '');
+
+    input.addEventListener('focus', function() {
+        this.value = '';
+        rebuildList();
+        list.classList.add('show');
     });
 
+    input.addEventListener('input', function() {
+        var term = this.value.toLowerCase();
+        var found = false;
+        list.querySelectorAll('li').forEach(function(li) {
+            var match = li.textContent.toLowerCase().indexOf(term) > -1;
+            li.style.display = match ? '' : 'none';
+            if (match) found = true;
+        });
+        if (!found && term) {
+            list.innerHTML = '<li class="no-results">No results found</li>';
+            list.classList.add('show');
+        } else if (!term) {
+            rebuildList();
+            list.classList.add('show');
+        }
+    });
+
+    list.addEventListener('mousedown', function(e) {
+        var li = e.target.closest('li');
+        if (!li || li.classList.contains('no-results')) return;
+        select.value = li.dataset.value;
+        input.value = li.textContent;
+        list.classList.remove('show');
+        if (formSubmit) formSubmit();
+    });
+
+    input.addEventListener('blur', function() {
+        setTimeout(function() {
+            list.classList.remove('show');
+            if (!select.value) input.value = allLabel || '';
+        }, 150);
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function() {
     var _poSearchTimer;
     var searchInput = document.querySelector('#poFilterForm input[name="search"]');
     if (searchInput) {
@@ -629,6 +683,21 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!calPopup.contains(e.target) && e.target !== rangeInput) calPopup.style.display = 'none';
     });
 
+    initSearchable('poFilterInput', 'poFilterList', 'poFilterSelect', function() {
+        document.getElementById('poFilterForm').submit();
+    }, 'All PO Numbers');
+    initSearchable('itemFilterInput', 'itemFilterList', 'itemFilterSelect', function() {
+        document.getElementById('poFilterForm').submit();
+    }, 'All Items');
+    initSearchable('lotItemInput', 'lotItemList', 'lotItemSelect', function() {
+        var f = document.getElementById('lotFilterForm');
+        var lotSel = document.getElementById('lotItemSelect');
+        var p = new URLSearchParams(new FormData(f));
+        p.set('controller', 'admin');
+        p.set('action', 'reports');
+        p.set('lot_item_id', lotSel.value);
+        window.location = '?' + p.toString() + '#stock-on-hand';
+    }, 'All Items');
     var rawStats = <?= json_encode(array_values($weeklyStats ?? [])) ?>;
     var weeklyDetails = <?= json_encode($weeklyDetails ?? []) ?>;
 
@@ -781,6 +850,7 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 </script>
 
+
 <!-- Export Preview Modal -->
 <div class="modal fade" id="exportPreviewModal">
     <div class="modal-dialog modal-xl">
@@ -819,6 +889,7 @@ document.addEventListener('DOMContentLoaded', function() {
             'po_number' => $i['customer_po_number'] ?? '',
             'po_date' => $i['po_date'] ? date('Y-m-d', strtotime($i['po_date'])) : '',
             'item' => $i['item_description'] ?? '',
+            'item_code' => $i['item_code'] ?? '',
             'po_qty' => intval($i['po_qty']),
             'delivered_quantity' => intval($i['delivered_quantity']),
             'uom_conversion' => intval($i['uom_conversion'] ?? 0),
@@ -829,16 +900,14 @@ document.addEventListener('DOMContentLoaded', function() {
     var exportBaseParams = '<?= $exportParams ?>';
     var exportDateFrom = '<?= htmlspecialchars($filterDateFrom) ?>';
     var exportDateTo = '<?= htmlspecialchars($filterDateTo) ?>';
-    var colLabels = { customer: 'Customer', po_number: 'PO#', po_date: 'PO Date', item: 'Item Name', order_qty: 'Order Qty', delivered_qty: 'Delivered Qty', balance_qty: 'Balance Qty', status: 'Status' };
-    var cols = ['customer', 'po_number', 'po_date', 'item', 'order_qty', 'delivered_qty', 'balance_qty', 'status'];
-    var simpleKeys = ['customer', 'po_number', 'po_date', 'item', 'status'];
+    var colLabels = { customer: 'Customer', po_number: 'PO#', po_date: 'PO Date', item_code: 'Item Code', item: 'Item Name', order_qty: 'Order Qty', delivered_qty: 'Delivered Qty', balance_qty: 'Balance Qty', status: 'Status' };
+    var cols = ['customer', 'po_number', 'po_date', 'item_code', 'item', 'order_qty', 'delivered_qty', 'balance_qty', 'status'];
+    var simpleKeys = ['customer', 'po_number', 'po_date', 'item_code', 'item', 'status'];
     var pairKeys = ['order_qty', 'delivered_qty', 'balance_qty'];
 
     function statusOf(item) {
-        if (item.delivered_quantity >= item.po_qty) return 'Closed';
-        if (item.manually_closed === 1 || item.po_manually_closed === 1) return 'Manually Closed';
-        if (item.delivered_quantity > 0) return 'Partial';
-        return 'Pending';
+        if (item.delivered_quantity >= item.po_qty || item.manually_closed === 1 || item.po_manually_closed === 1) return 'Closed';
+        return 'Open';
     }
 
     function selectedCols() {
@@ -852,6 +921,7 @@ document.addEventListener('DOMContentLoaded', function() {
             po_number: item.po_number,
             po_date: item.po_date,
             item: item.item,
+            item_code: item.item_code,
             status: statusOf(item)
         };
         pairKeys.forEach(function(k) {
@@ -922,5 +992,6 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 });
 </script>
+
 
 

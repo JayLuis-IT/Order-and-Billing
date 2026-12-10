@@ -4,20 +4,17 @@
 <?php
 $poItems = $poItemSummary ?? [];
 $totalItems = count($poItems);
-$completedCount = 0;
-$inProgressCount = 0;
-$pendingCount = 0;
+$closedCount = 0;
+$openCount = 0;
 $poNumbers = [];
 $itemNames = [];
 foreach ($poItems as $item) {
     $delivered = intval($item['delivered_quantity']);
     $ordered = intval($item['po_qty']);
-    if ($delivered >= $ordered) {
-        $completedCount++;
-    } elseif ($delivered > 0) {
-        $inProgressCount++;
+    if (($delivered >= $ordered && $ordered > 0) || intval($item['manually_closed'] ?? 0) === 1 || intval($item['po_manually_closed'] ?? 0) === 1) {
+        $closedCount++;
     } else {
-        $pendingCount++;
+        $openCount++;
     }
     $poNumbers[$item['customer_po_number']] = $item['customer_po_number'];
     $itemNames[$item['item_description']] = $item['item_description'];
@@ -50,9 +47,8 @@ if ($filterStatus !== '') {
     $filteredItems = array_filter($filteredItems, function($i) use ($filterStatus) {
         $d = intval($i['delivered_quantity']);
         $q = intval($i['po_qty']);
-        if ($filterStatus === 'completed') return $p >= $q && $d >= $q;
-        if ($filterStatus === 'in-progress') return $d > 0 && $d < $q;
-        if ($filterStatus === 'pending') return $d === 0;
+        if ($filterStatus === 'closed') return ($d >= $q && $q > 0) || intval($i['manually_closed'] ?? 0) === 1 || intval($i['po_manually_closed'] ?? 0) === 1;
+        if ($filterStatus === 'open') return !(($d >= $q && $q > 0) || intval($i['manually_closed'] ?? 0) === 1 || intval($i['po_manually_closed'] ?? 0) === 1);
         return true;
     });
 }
@@ -92,9 +88,8 @@ if ($filterStatus !== '') $baseUrl .= '&status_filter=' . urlencode($filterStatu
             </select>
             <select name="status_filter" class="form-select form-select-sm filter-select" style="width: 160px;" onchange="document.getElementById('poFilterForm').submit()">
                 <option value="">All Status</option>
-                <option value="completed" <?= $filterStatus === 'completed' ? 'selected' : '' ?>>Completed</option>
-                <option value="in-progress" <?= $filterStatus === 'in-progress' ? 'selected' : '' ?>>In Progress</option>
-                <option value="pending" <?= $filterStatus === 'pending' ? 'selected' : '' ?>>Pending</option>
+                <option value="open" <?= $filterStatus === 'open' ? 'selected' : '' ?>>Open</option>
+                <option value="closed" <?= $filterStatus === 'closed' ? 'selected' : '' ?>>Closed</option>
             </select>
         </form>
         </div>
@@ -112,24 +107,16 @@ if ($filterStatus !== '') $baseUrl .= '&status_filter=' . urlencode($filterStatu
             <div class="col-md-3">
                 <div class="card text-center border-success">
                     <div class="card-body py-2">
-                        <div class="text-success fs-4 fw-bold"><?= $completedCount ?></div>
-                        <small class="text-muted">Completed</small>
+                        <div class="text-success fs-4 fw-bold"><?= $closedCount ?></div>
+                        <small class="text-muted">Closed</small>
                     </div>
                 </div>
             </div>
             <div class="col-md-3">
-                <div class="card text-center border-warning">
+                <div class="card text-center border-primary">
                     <div class="card-body py-2">
-                        <div class="text-warning fs-4 fw-bold"><?= $inProgressCount ?></div>
-                        <small class="text-muted">In Progress</small>
-                    </div>
-                </div>
-            </div>
-            <div class="col-md-3">
-                <div class="card text-center border-secondary">
-                    <div class="card-body py-2">
-                        <div class="text-secondary fs-4 fw-bold"><?= $pendingCount ?></div>
-                        <small class="text-muted">Pending</small>
+                        <div class="text-primary fs-4 fw-bold"><?= $openCount ?></div>
+                        <small class="text-muted">Open</small>
                     </div>
                 </div>
             </div>
@@ -158,15 +145,12 @@ if ($filterStatus !== '') $baseUrl .= '&status_filter=' . urlencode($filterStatu
                             $delivered = intval($item['delivered_quantity']);
                             $balance = $ordered - $delivered;
                             $uomConv = intval($item['uom_conversion'] ?? 0);
-                            if ($delivered >= $ordered) {
-                                $status = 'Completed';
+                            if (($delivered >= $ordered && $ordered > 0) || intval($item['manually_closed'] ?? 0) === 1 || intval($item['po_manually_closed'] ?? 0) === 1) {
+                                $status = 'Closed';
                                 $badgeClass = 'bg-success';
-                            } elseif ($delivered > 0) {
-                                $status = 'In Progress';
-                                $badgeClass = 'bg-warning text-dark';
                             } else {
-                                $status = 'Pending';
-                                $badgeClass = 'bg-secondary';
+                                $status = 'Open';
+                                $badgeClass = 'bg-primary';
                             }
                         ?>
                             <tr>

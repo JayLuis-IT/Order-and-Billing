@@ -296,7 +296,7 @@ function viewPODetails(poId) {
                             </div>
                         </td>
                         <td><small class="text-muted">${deliveredText}</small></td>
-                        <td><small class="badge ${remaining <= 0 ? 'bg-success' : 'bg-warning'}">${remaining}</small></td>
+                        <td><small class="badge ${remaining <= 0 ? 'bg-success' : 'bg-warning'}">${remaining} pcs</small></td>
                     </tr>`;
                 });
             } else {

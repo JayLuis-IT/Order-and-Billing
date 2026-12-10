@@ -571,6 +571,7 @@ class ProductionController {
                         throw new \RuntimeException('Row ' . ($i + 1) . ': Lot "' . $lotNumber . '" is Closed — ' . $validLot['produced_qty'] . ' / ' . $validLot['target_qty'] . ' produced for ' . $item['item_code'] . '. Closed lots cannot receive further input.');
                     }
 
+
                     $pcsVal = intval($pcsPerCases[$i] ?? 0);
                     if ($pcsVal <= 0) {
                         $pcsVal = intval($item['uom_conversion'] ?? 0);
