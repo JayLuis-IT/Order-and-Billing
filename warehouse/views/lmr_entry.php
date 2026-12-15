@@ -796,6 +796,13 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (!firstInvalid) firstInvalid = customerSelectEl;
             }
 
+            var lotNumberEl = document.querySelector('input[name="lot_number"]');
+            if (!lotNumberEl.value.trim()) {
+                errors.push('Lot Number is required.');
+                lotNumberEl.classList.add('is-invalid');
+                if (!firstInvalid) firstInvalid = lotNumberEl;
+            }
+
             var qtyOrderedEl = document.getElementById('headerQtyOrdered');
             var bomSelectEl = document.getElementById('bomCode');
             if (!qtyOrderedEl.value || parseFloat(qtyOrderedEl.value) <= 0) {
