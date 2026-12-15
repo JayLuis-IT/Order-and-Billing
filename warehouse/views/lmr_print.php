@@ -73,6 +73,9 @@ foreach ($breakdown as $line) {
 $batchLot = !empty($lmr['batch_lot_no']) ? $lmr['batch_lot_no'] : ($lmr['lot_series'] ?? '');
 $batchDisplay = $batchLot;
 
+// Printing is allowed only for Released / Completed LMRs (preview is always viewable)
+$canPrint = $canPrint ?? in_array($lmr['lmr_status'] ?? '', ['Released', 'Completed'], true);
+
 // Underline field helper: filled value or blank rule
 $uf = function ($val) {
     $val = trim((string) $val);
@@ -281,13 +284,52 @@ $uf = function ($val) {
             min-width: 120px;
         }
     }
+
+    /* ── Not-released denial (preview only, printing blocked) ── */
+    .draft-badge {
+        display: inline-block;
+        margin-top: 8px;
+        padding: 3px 12px;
+        border: 2px solid #b02a37;
+        border-radius: 4px;
+        color: #b02a37;
+        font-weight: bold;
+        font-size: 13px;
+        letter-spacing: 1px;
+        transform: rotate(-2deg);
+    }
+    .print-denied-bar {
+        display: none;
+        text-align: center;
+        padding: 24px;
+    }
+    .print-denied-bar .denied-box {
+        display: inline-block;
+        padding: 14px 22px;
+        border: 2px solid #b02a37;
+        border-radius: 6px;
+        color: #b02a37;
+        font-weight: bold;
+        font-size: 14px;
+        background: #fff;
+    }
+    @media print {
+        body.not-released .sheet { display: none !important; }
+        body.not-released .print-denied-bar { display: block !important; }
+    }
 </style>
 </head>
-<body>
+<body class="<?= $canPrint ? '' : 'not-released' ?>">
 
 <div class="toolbar no-print">
     <a href="?controller=lmr&action=view&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>">&larr; Back to LMR</a>
-    <button type="button" onclick="window.print()">🖨 Print</button>
+    <?php if ($canPrint): ?>
+        <button type="button" onclick="window.print()">🖨 Print</button>
+    <?php else: ?>
+        <span class="denied-note" style="align-self:center;color:#b02a37;font-weight:bold;">
+            ⚠ LMR not released — printing is disabled (preview only)
+        </span>
+    <?php endif; ?>
 </div>
 
 <div class="sheet">
@@ -301,6 +343,12 @@ $uf = function ($val) {
     </div>
 
     <div class="doc-title">Lot Manufacturing Record</div>
+
+    <?php if (!$canPrint): ?>
+        <div style="text-align:center;">
+            <span class="draft-badge no-print">DRAFT — NOT RELEASED</span>
+        </div>
+    <?php endif; ?>
 
     <table class="meta-table">
         <tr>
@@ -436,6 +484,12 @@ $uf = function ($val) {
     </div>
 
 </div>
+
+<?php if (!$canPrint): ?>
+<div class="print-denied-bar">
+    <div class="denied-box">Printing is disabled — this LMR is not released yet.</div>
+</div>
+<?php endif; ?>
 
 </body>
 </html>

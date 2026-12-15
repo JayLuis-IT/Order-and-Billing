@@ -580,6 +580,7 @@ class LmrController {
             'items' => $this->lmrModel->getItemsForDisplay($id),
             'breakdown' => $this->lmrModel->getLmrBomBreakdown($id),
             'documentId' => 'LMR-' . $order['lmr_number'],
+            'canPrint' => in_array($order['lmr_status'] ?? '', ['Released', 'Completed'], true),
         ];
 
         extract($data);
