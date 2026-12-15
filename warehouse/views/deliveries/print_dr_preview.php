@@ -365,12 +365,43 @@ if ($isGreenCross) {
                     $qty = $d['delivery_quantity'] ?? 0;
                     $conv = $d['actual_uom_conversion'] ?? $d['uom_conversion'] ?? null;
                     $itemUom = $d['item_uom'] ?? '';
+                    $conv = ($conv && intval($conv) > 0) ? intval($conv) : 0;
                     $cases = ($conv && $itemUom !== 'CASE') ? floor($qty / $conv) : 0;
-
+                    $excess = ($conv && $itemUom !== 'CASE') ? ($qty % $conv) : 0;
+                    $lotLabel = !empty($d['lot_number']) ? 'Lot # ' . $d['lot_number'] : '';
+                    $itemDesc = !empty($d['item_description']) ? $d['item_description'] : '';
+                ?>
+                <?php if ($excess > 0): ?>
+                    <?php if ($cases > 0): ?>
+                    <div class="dr-row">
+                        <div class="dr-col-qty"><?= number_format($cases * $conv) ?></div>
+                        <div class="dr-col-unit">Pcs</div>
+                        <div class="dr-col-desc dr-desc-wrap"><?php
+                            $caseParts = [];
+                            if ($itemDesc !== '') $caseParts[] = $itemDesc;
+                            $caseParts[] = $cases . ' CASE' . ($cases > 1 ? 'S' : '');
+                            if ($lotLabel !== '') $caseParts[] = $lotLabel;
+                            echo htmlspecialchars(implode(' | ', $caseParts));
+                        ?></div>
+                    </div>
+                    <?php endif; ?>
+                    <div class="dr-row">
+                        <div class="dr-col-qty"><?= number_format($excess) ?></div>
+                        <div class="dr-col-unit">Pcs</div>
+                        <div class="dr-col-desc dr-desc-wrap"><?php
+                            $openParts = [];
+                            if ($itemDesc !== '') $openParts[] = $itemDesc;
+                            $openParts[] = '1 Open Case';
+                            if ($lotLabel !== '') $openParts[] = $lotLabel;
+                            echo htmlspecialchars(implode(' | ', $openParts));
+                        ?></div>
+                    </div>
+                <?php else: ?>
+                <?php
                     $descParts = [];
-                    if (!empty($d['item_description'])) $descParts[] = $d['item_description'];
+                    if ($itemDesc !== '') $descParts[] = $itemDesc;
                     if ($cases > 0) $descParts[] = $cases . ' CASE';
-                    if (!empty($d['lot_number'])) $descParts[] = 'Lot # ' . $d['lot_number'];
+                    if ($lotLabel !== '') $descParts[] = $lotLabel;
                     $fullDesc = implode(' | ', $descParts);
                 ?>
                 <div class="dr-row">
@@ -378,6 +409,7 @@ if ($isGreenCross) {
                     <div class="dr-col-unit">Pcs</div>
                     <div class="dr-col-desc dr-desc-wrap"><?= htmlspecialchars($fullDesc) ?></div>
                 </div>
+                <?php endif; ?>
                 <?php endforeach; ?>
                 <div class="dr-row" style="margin-top: 4px;">
                     <div class="dr-col-qty"></div>

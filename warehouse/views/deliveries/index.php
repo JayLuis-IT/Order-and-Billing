@@ -309,7 +309,7 @@
                             </div>
                             <div class="mb-3">
                                 <label class="form-label">Purchase Order *</label>
-                                <select name="po_id" id="poSelect" class="form-select filter-select" required>
+                                <select name="po_id" id="poSelect" class="form-select d-none" required>
                                     <option value="">Select PO</option>
                                 </select>
                                 <div class="searchable-wrap" id="poSelectWrap">
@@ -446,6 +446,40 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-lg me-1"></i>Cancel</button>
                 <button type="button" class="btn btn-warning" id="overShipmentContinueBtn"><i class="bi bi-check-lg me-1"></i>Continue Anyway</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Open Case Confirm Modal -->
+<div class="modal fade" id="openCaseConfirmModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-warning text-dark">
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle me-2"></i>Not an Exact Case Conversion</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-warning">
+                    <i class="bi bi-exclamation-circle me-1"></i>
+                    The number you entered is not equal to a full case conversion of the item. Continue to record with 1 Open Case?
+                </div>
+                <table class="table table-sm table-bordered mb-0">
+                    <thead>
+                        <tr>
+                            <th>Item</th>
+                            <th>Lot No.</th>
+                            <th class="text-end">Quantity</th>
+                            <th class="text-end">Full Cases</th>
+                            <th class="text-end">Open Case</th>
+                        </tr>
+                    </thead>
+                    <tbody id="openCaseItemsBody"></tbody>
+                </table>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-lg me-1"></i>Cancel</button>
+                <button type="button" class="btn btn-warning" id="openCaseContinueBtn"><i class="bi bi-check-lg me-1"></i>Continue with 1 Open Case</button>
             </div>
         </div>
     </div>
@@ -1022,7 +1056,8 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
                                 w.innerHTML = '<small class="text-danger"><i class="bi bi-exclamation-circle"></i> Exceeds available ' + avail + ' pcs.</small>';
                             } else if (qty > 0 && conv > 0 && qty % conv !== 0) {
                                 var rem = qty % conv;
-                                w.innerHTML = '<small class="text-danger"><i class="bi bi-exclamation-triangle"></i> ' + rem + ' pc' + (rem > 1 ? 's' : '') + ' excess. Use ' + (qty - rem) + ' or ' + (qty + (conv - rem)) + '.</small>';
+                                var fullCases = Math.floor(qty / conv);
+                                w.innerHTML = '<small class="text-warning"><i class="bi bi-exclamation-triangle"></i> Not an exact case conversion: ' + fullCases + ' Case' + (fullCases === 1 ? '' : 's') + ' + 1 Open Case (' + rem + ' pc' + (rem > 1 ? 's' : '') + ' excess). Confirm on save to continue.</small>';
                             } else {
                                 w.textContent = '';
                             }
@@ -1076,7 +1111,8 @@ document.addEventListener('DOMContentLoaded', populateDeliveryFilters);
 
         w.innerHTML = overShipWarn ? (existingHtml ? existingHtml + '<br>' + overShipWarn : overShipWarn) : existingHtml;
 
-        w.innerHTML = overShipWarn || '';
+        w.innerHTML = overShipWarn ? (existingHtml ? existingHtml + '<br>' + overShipWarn : overShipWarn) : existingHtml;
+
         updateSubmitButton();
     }
 
@@ -1153,12 +1189,16 @@ document.getElementById('createDeliveryModal').addEventListener('hidden.bs.modal
     var saveBtn = form.querySelector('button[type="submit"]');
     saveBtn.disabled = false;
     deliveryFormConfirmed = false;
+    openCaseConfirmed = false;
 });
 
 document.querySelector('#createDeliveryModal form').addEventListener('submit', function(e) {
     if (deliveryFormConfirmed) return;
     e.preventDefault();
+    processDeliveryForm();
+});
 
+function processDeliveryForm() {
     var poSelect = document.getElementById('poSelect');
 
     if (!poSelect.value) {
@@ -1167,6 +1207,7 @@ document.querySelector('#createDeliveryModal form').addEventListener('submit', f
     }
 
     var lotData = {};
+    var openCaseLots = [];
     var hasError = false;
 
     document.querySelectorAll('#availableItemsContainer input[type="checkbox"]:checked').forEach(function(chk) {
@@ -1188,16 +1229,45 @@ document.querySelector('#createDeliveryModal form').addEventListener('submit', f
             return;
         }
         if (conv > 0 && qty % conv !== 0) {
-            hasError = true;
             var rem = qty % conv;
-            Dlg.alert('Quantity for lot #' + lotId + ' is ' + qty + ' pcs, but ' + conv + ' pcs/case means ' + rem + ' pc' + (rem > 1 ? 's' : '') + ' excess.\n\nUse ' + (qty - rem) + ' or ' + (qty + (conv - rem)) + ' pcs.');
-            return;
+            var fullCases = Math.floor(qty / conv);
+            var itemLabel = 'Independent FG';
+            if (loadedItemMap[lotId]) itemLabel = loadedItemMap[lotId].item_code || loadedItemMap[lotId].item_description || 'Independent FG';
+            openCaseLots.push({
+                itemLabel: itemLabel,
+                lotLabel: chk.dataset.lotNumber || ('Lot #' + lotId),
+                qty: qty,
+                conv: conv,
+                fullCases: fullCases,
+                excess: rem
+            });
         }
 
         lotData[lotId] = { qty: qty, conv: conv, subLots: JSON.parse(chk.dataset.subLots || '[]') };
     });
 
     if (hasError) return;
+
+    if (openCaseLots.length > 0 && !openCaseConfirmed) {
+        var ocRows = '';
+        openCaseLots.forEach(function(o) {
+            ocRows += '<tr>' +
+                '<td>' + o.itemLabel + '</td>' +
+                '<td>' + o.lotLabel + '</td>' +
+                '<td class="text-end">' + o.qty + ' pcs</td>' +
+                '<td class="text-end">' + o.fullCases + ' Case' + (o.fullCases === 1 ? '' : 's') + '</td>' +
+                '<td class="text-end">1 Open Case (' + o.excess + ' pc' + (o.excess > 1 ? 's' : '') + ' excess)</td>' +
+                '</tr>';
+        });
+        document.getElementById('openCaseItemsBody').innerHTML = ocRows;
+        openCaseProceedCallback = function() {
+            openCaseConfirmed = true;
+            processDeliveryForm();
+        };
+        new bootstrap.Modal(document.getElementById('openCaseConfirmModal')).show();
+        return;
+    }
+    openCaseConfirmed = false;
 
     var lotPairs = [];
     for (var lotId in lotData) {
@@ -1323,10 +1393,26 @@ document.querySelector('#createDeliveryModal form').addEventListener('submit', f
             previewModal.show();
         }
     }
-});
+}
 
 var deliveryFormConfirmed = false;
+var openCaseConfirmed = false;
+var openCaseProceedCallback = null;
 var overShipmentProceedCallback = null;
+
+document.getElementById('openCaseContinueBtn').addEventListener('click', function() {
+    var ocModal = bootstrap.Modal.getInstance(document.getElementById('openCaseConfirmModal'));
+    if (ocModal) ocModal.hide();
+    if (typeof openCaseProceedCallback === 'function') {
+        var cb = openCaseProceedCallback;
+        openCaseProceedCallback = null;
+        cb();
+    }
+});
+
+document.getElementById('openCaseConfirmModal').addEventListener('hidden.bs.modal', function() {
+    openCaseProceedCallback = null;
+});
 
 document.getElementById('overShipmentContinueBtn').addEventListener('click', function() {
     var overModal = bootstrap.Modal.getInstance(document.getElementById('overShipmentConfirmModal'));
