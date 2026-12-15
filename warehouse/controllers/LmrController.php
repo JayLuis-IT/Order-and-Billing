@@ -141,6 +141,17 @@ class LmrController {
             exit;
         }
 
+        if (trim((string) ($header['lot_number'] ?? '')) === '') {
+            if ($isAjax) {
+                header('Content-Type: application/json');
+                echo json_encode(['success' => false, 'error' => 'Lot Number is required.']);
+                exit;
+            }
+            $_SESSION['error'] = 'Lot Number is required.';
+            header('Location: ?controller=lmr&action=create');
+            exit;
+        }
+
         $bomError = $this->validateHeaderBom($header);
         if ($bomError !== null) {
             if ($isAjax) {
@@ -295,6 +306,17 @@ class LmrController {
             exit;
         }
 
+        if (trim((string) ($header['lot_number'] ?? '')) === '') {
+            if ($isAjax) {
+                header('Content-Type: application/json');
+                echo json_encode(['success' => false, 'error' => 'Lot Number is required.']);
+                exit;
+            }
+            $_SESSION['error'] = 'Lot Number is required.';
+            header('Location: ?controller=lmr&action=edit&id=' . $lmrId);
+            exit;
+        }
+
         $bomError = $this->validateHeaderBom($header);
         if ($bomError !== null) {
             if ($isAjax) {
@@ -422,6 +444,12 @@ class LmrController {
         if (!$order) {
             $_SESSION['error'] = 'LMR not found.';
             header('Location: ?controller=lmr&action=index');
+            exit;
+        }
+
+        if (trim((string) ($order['lot_number'] ?? '')) === '') {
+            $_SESSION['error'] = 'Cannot release LMR-' . htmlspecialchars($order['lmr_number']) . ': Lot Number is required. Edit the LMR to set its lot number first.';
+            header('Location: ?controller=lmr&action=release&id=' . $id);
             exit;
         }
 

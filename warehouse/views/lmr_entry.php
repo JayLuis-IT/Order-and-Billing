@@ -154,8 +154,8 @@
                 <input type="text" name="lot_series" class="form-control" placeholder="Enter batch / lot series" value="<?= htmlspecialchars($lmr['lot_series'] ?? '') ?>">
             </div>
             <div class="col-md-4">
-                <label class="form-label fw-semibold">Lot Number</label>
-                <input type="text" name="lot_number" class="form-control" placeholder="Optional" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>">
+                <label class="form-label fw-semibold">Lot Number <span class="text-danger">*</span></label>
+                <input type="text" name="lot_number" class="form-control" placeholder="Enter lot number" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>" required>
             </div>
             <div class="col-md-4">
                 <label class="form-label fw-semibold">Date Started</label>
