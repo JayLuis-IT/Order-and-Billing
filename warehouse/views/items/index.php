@@ -61,7 +61,9 @@ $canAddItem = ($canEdit ?? false) || ($canAddItem ?? false);
                            data-type="<?= htmlspecialchars($item['item_type'] ?? '') ?>"
                            data-uom="<?= htmlspecialchars($item['item_uom']) ?>"
                            data-supplier="<?= (int)($item['supplier_id'] ?? 0) ?>"
-                           data-price="<?= htmlspecialchars((string)($item['item_amount'] ?? '0')) ?>"><strong class="text-primary"><?= htmlspecialchars($item['item_code']) ?></strong></a>
+                           data-price="<?= htmlspecialchars((string)($item['item_amount'] ?? '0')) ?>"
+                           data-customer="<?= htmlspecialchars((string)($item['customer_id'] ?? '')) ?>"
+                           data-conversion="<?= htmlspecialchars((string)($item['uom_conversion'] ?? '')) ?>"><strong class="text-primary"><?= htmlspecialchars($item['item_code']) ?></strong></a>
                         <?php else: ?>
                         <strong class="text-primary"><?= htmlspecialchars($item['item_code']) ?></strong>
                         <?php endif; ?>
@@ -98,6 +100,8 @@ $canAddItem = ($canEdit ?? false) || ($canAddItem ?? false);
                                 data-uom="<?= htmlspecialchars($item['item_uom']) ?>"
                                 data-supplier="<?= (int)($item['supplier_id'] ?? 0) ?>"
                                 data-price="<?= htmlspecialchars((string)($item['item_amount'] ?? '0')) ?>"
+                                data-customer="<?= htmlspecialchars((string)($item['customer_id'] ?? '')) ?>"
+                                data-conversion="<?= htmlspecialchars((string)($item['uom_conversion'] ?? '')) ?>"
                                 title="Edit Item" aria-label="Edit Item">
                             <i class="bi bi-pencil"></i>
                         </button>
@@ -157,10 +161,16 @@ $canAddItem = ($canEdit ?? false) || ($canAddItem ?? false);
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-                <div class="mb-3">
+                <div class="position-relative">
                     <label for="addItemCode" class="form-label">Item Code <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="addItemCode" name="code" maxlength="50" placeholder="e.g. RM-0001" required>
+                    <input type="text" class="form-control" id="addItemCode" name="code" maxlength="50" placeholder="e.g. RM-0001" required autocomplete="off">
+                    <?php if (!$isRnd): ?>
+                    <div id="addItemSuggest" class="list-group position-absolute shadow d-none" style="z-index:1070; max-height:220px; overflow-y:auto;"></div>
+                    <?php endif; ?>
                 </div>
+                <?php if (!$isRnd): ?>
+                <div id="addItemAdoptBanner" class="alert alert-warning py-2 mb-3 small d-none"></div>
+                <?php endif; ?>
                 <div class="mb-3">
                     <label for="addItemDescription" class="form-label">Description <span class="text-danger">*</span></label>
                     <input type="text" class="form-control" id="addItemDescription" name="description" maxlength="255" placeholder="Item description" required>
@@ -192,6 +202,23 @@ $canAddItem = ($canEdit ?? false) || ($canAddItem ?? false);
                         </datalist>
                     </div>
                 </div>
+                <?php if (!$isRnd): ?>
+                <div class="row <?php if (!$isRnd): ?>fg-only-fields<?php endif; ?>" id="addItemFgFields">
+                    <div class="col-md-6 mb-3">
+                        <label for="addItemCustomer" class="form-label">Customer <span class="text-danger">* (FG / SFG)</span></label>
+                        <select class="form-select" id="addItemCustomer" name="customer_id">
+                            <option value="">Select Customer</option>
+                            <?php foreach (($customers ?? []) as $cust): ?>
+                            <option value="<?= (int)$cust['customer_id'] ?>"><?= htmlspecialchars(trim(($cust['customer_code'] ?? '') . ' - ' . ($cust['customer_name'] ?? ''))) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-6 mb-3">
+                        <label for="addItemConversion" class="form-label">Cases Conversion <span class="text-muted small">(FG / SFG)</span></label>
+                        <input type="number" class="form-control" id="addItemConversion" name="uom_conversion" min="1" placeholder="e.g. 10 means 10 PCS = 1 CS">
+                    </div>
+                </div>
+                <?php endif; ?>
                 <?php if ($isRnd): ?>
                 <hr>
                 <div class="d-flex justify-content-between align-items-center mb-2">
@@ -333,6 +360,145 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 </script>
 <?php endif; ?>
+<?php if (!$isRnd): ?>
+<script>
+// Warehouse Add Item modal: type-ahead suggestions + "adopt existing item" mode.
+document.addEventListener('DOMContentLoaded', function() {
+    var addModalEl = document.getElementById('addItemModal');
+    var codeInput = document.getElementById('addItemCode');
+    var descInput = document.getElementById('addItemDescription');
+    var typeSelect = document.getElementById('addItemType');
+    var custSel = document.getElementById('addItemCustomer');
+    var convInput = document.getElementById('addItemConversion');
+    var sohInput = document.getElementById('addItemSoh');
+    var dropdown = document.getElementById('addItemSuggest');
+    var banner = document.getElementById('addItemAdoptBanner');
+    var saveBtn = addModalEl ? addModalEl.querySelector('button[type="submit"]') : null;
+    if (!addModalEl || !codeInput) return;
+
+    var adoptItem = null;
+    var suggestTimer = null;
+    var adoptTypeMirror = null;
+
+    function fgTypeSelected() {
+        return typeSelect.value === 'FG' || typeSelect.value === 'SFG';
+    }
+
+    function toggleFgFields() {
+        var show = fgTypeSelected() || adoptItem !== null;
+        custSel.parentElement.style.display = show ? '' : 'none';
+        convInput.parentElement.style.display = show ? '' : 'none';
+    }
+
+    function setAdoptMode(item) {
+        adoptItem = item;
+        codeInput.value = item.item_code || '';
+        descInput.value = item.item_description || '';
+        typeSelect.value = item.item_type || 'FG';
+        codeInput.readOnly = true;
+        descInput.readOnly = true;
+        typeSelect.disabled = true;
+        // A disabled select never submits — mirror the locked type in a hidden input
+        if (adoptTypeMirror) adoptTypeMirror.remove();
+        adoptTypeMirror = document.createElement('input');
+        adoptTypeMirror.type = 'hidden';
+        adoptTypeMirror.name = 'type';
+        adoptTypeMirror.value = typeSelect.value;
+        codeInput.form.appendChild(adoptTypeMirror);
+        if (sohInput) sohInput.parentElement.style.display = 'none';
+        var assigned = item.customer_id && parseInt(item.customer_id, 10) > 0;
+        dropdown.classList.add('d-none');
+        banner.classList.remove('d-none', 'alert-danger', 'alert-warning');
+        if (assigned) {
+            custSel.value = String(item.customer_id);
+            convInput.value = item.uom_conversion || '';
+            banner.classList.add('alert-danger');
+            banner.innerHTML = '<strong>' + escHtml(item.item_code) + ' already exists and is assigned to a customer.</strong> Creating it again would duplicate it — edit the existing item instead.';
+            if (saveBtn) saveBtn.disabled = true;
+        } else {
+            custSel.value = '';
+            convInput.value = item.uom_conversion || '';
+            banner.classList.add('alert-warning');
+            banner.innerHTML = '<strong>Existing item — will be adopted, not duplicated.</strong> Code, description and type are locked; set the Customer and Cases Conversion, then Save. <a href="#" id="adoptCancel">Not this item</a>';
+            if (saveBtn) saveBtn.disabled = false;
+            var cancel = document.getElementById('adoptCancel');
+            if (cancel) cancel.addEventListener('click', function(e) {
+                e.preventDefault();
+                resetFields();
+            });
+        }
+        toggleFgFields();
+    }
+
+    function resetFields() {
+        adoptItem = null;
+        codeInput.readOnly = false;
+        descInput.readOnly = false;
+        typeSelect.disabled = false;
+        if (adoptTypeMirror) { adoptTypeMirror.remove(); adoptTypeMirror = null; }
+        codeInput.value = '';
+        descInput.value = '';
+        custSel.value = '';
+        convInput.value = '';
+        if (sohInput) sohInput.parentElement.style.display = '';
+        banner.classList.add('d-none');
+        if (saveBtn) saveBtn.disabled = false;
+        dropdown.classList.add('d-none');
+        typeSelect.value = '';
+        toggleFgFields();
+    }
+
+    function escHtml(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+
+    function hideDropdown() { dropdown.classList.add('d-none'); }
+
+    function fetchSuggestions(q) {
+        fetch('?controller=warehouse&action=searchItems&q=' + encodeURIComponent(q))
+            .then(function(r) { return r.json(); })
+            .then(function(items) {
+                dropdown.innerHTML = '';
+                if (!items || !items.length) { hideDropdown(); return; }
+                items.slice(0, 8).forEach(function(it) {
+                    var assigned = it.customer_id && parseInt(it.customer_id, 10) > 0;
+                    var b = document.createElement('button');
+                    b.type = 'button';
+                    b.className = 'list-group-item list-group-item-action py-1 px-2';
+                    b.innerHTML = '<strong>' + escHtml(it.item_code) + '</strong> — ' + escHtml(it.item_description) +
+                        ' <small class="' + (assigned ? 'text-muted' : 'text-warning fw-semibold') + '">' +
+                        (assigned ? 'Customer: #' + it.customer_id : 'Unassigned') + '</small>';
+                    b.addEventListener('click', function() { setAdoptMode(it); });
+                    dropdown.appendChild(b);
+                });
+                dropdown.classList.remove('d-none');
+            })
+            .catch(function() { hideDropdown(); });
+    }
+
+    [codeInput, descInput].forEach(function(inp) {
+        inp.addEventListener('input', function() {
+            if (adoptItem) return;
+            clearTimeout(suggestTimer);
+            var q = inp.value.trim();
+            if (q.length < 1) { hideDropdown(); return; }
+            suggestTimer = setTimeout(function() { fetchSuggestions(q); }, 300);
+        });
+    });
+
+    document.addEventListener('click', function(e) {
+        if (!dropdown.contains(e.target) && e.target !== codeInput && e.target !== descInput) hideDropdown();
+    });
+
+    typeSelect.addEventListener('change', toggleFgFields);
+    toggleFgFields();
+
+    addModalEl.addEventListener('hidden.bs.modal', resetFields);
+});
+</script>
+<?php endif; ?>
 <?php endif; ?>
 
 <?php if ($canEdit ?? false): ?>
@@ -431,6 +597,23 @@ document.addEventListener('DOMContentLoaded', function() {
                         </datalist>
                     </div>
                 </div>
+                <?php if (!$isRnd): ?>
+                <div class="row" id="editItemFgFields">
+                    <div class="col-md-6 mb-3">
+                        <label for="editItemCustomer" class="form-label">Customer <span class="text-danger">* (FG / SFG)</span></label>
+                        <select class="form-select" id="editItemCustomer" name="customer_id">
+                            <option value="">Select Customer</option>
+                            <?php foreach (($customers ?? []) as $cust): ?>
+                            <option value="<?= (int)$cust['customer_id'] ?>"><?= htmlspecialchars(trim(($cust['customer_code'] ?? '') . ' - ' . ($cust['customer_name'] ?? ''))) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-6 mb-3">
+                        <label for="editItemConversion" class="form-label">Cases Conversion <span class="text-muted small">(FG / SFG)</span></label>
+                        <input type="number" class="form-control" id="editItemConversion" name="uom_conversion" min="1" placeholder="e.g. 10 means 10 PCS = 1 CS">
+                    </div>
+                </div>
+                <?php endif; ?>
 
                 <hr>
                 <div class="row g-3">
@@ -609,6 +792,10 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('editItemType').value = btn.dataset.type || '';
         document.getElementById('editItemUom').value = btn.dataset.uom || '';
         document.getElementById('editItemSupplierId').value = btn.dataset.supplier || '';
+        var custEl = document.getElementById('editItemCustomer');
+        if (custEl) custEl.value = btn.dataset.customer || '';
+        var convEl = document.getElementById('editItemConversion');
+        if (convEl) convEl.value = btn.dataset.conversion || '';
         document.getElementById('apForm').classList.add('d-none');
         document.getElementById('apPrice').value = '';
         document.getElementById('apDate').value = '';
@@ -623,6 +810,20 @@ document.addEventListener('DOMContentLoaded', function() {
             openEditModal(btn);
         });
     });
+
+    // Customer + conversion fields apply to FG/SFG only
+    var editTypeSelect = document.getElementById('editItemType');
+    if (editTypeSelect) {
+        var toggleEditFgFields = function() {
+            var wrap = document.getElementById('editItemFgFields');
+            if (wrap) {
+                var fg = editTypeSelect.value === 'FG' || editTypeSelect.value === 'SFG';
+                wrap.style.display = fg ? '' : 'none';
+            }
+        };
+        editTypeSelect.addEventListener('change', toggleEditFgFields);
+        toggleEditFgFields();
+    }
 
     // Supplier row → select + re-render right pane
     document.getElementById('apSuppliersBody').addEventListener('click', function(e) {

@@ -4168,8 +4168,42 @@ class WarehouseController {
         // Supplier dropdown for the edit modal (all non-deleted; inactive
         // labeled in the view so an existing link is never silently dropped).
         $data['suppliers'] = $this->supplierModel->getAll(false);
+        $data['customers'] = $this->catalogModel->getCustomers();
         $data['page_title'] = 'Item Master List';
         $this->render('items/index', $data);
+    }
+
+    /** Item-modal helpers: normalize customer / conversion form input. */
+    private function parseCustomerIdInput($raw) {
+        $raw = trim((string) $raw);
+        if ($raw === '' || (int)$raw <= 0) {
+            return null;
+        }
+        $id = (int)$raw;
+        foreach ($this->catalogModel->getCustomers() as $c) {
+            if ((int)$c['customer_id'] === $id) {
+                return $id;
+            }
+        }
+        return null;
+    }
+
+    private function customerName($customerId) {
+        foreach ($this->catalogModel->getCustomers() as $c) {
+            if ((int)$c['customer_id'] === (int)$customerId) {
+                return $c['customer_name'] ?? '';
+            }
+        }
+        return '';
+    }
+
+    private function parseConversionInput($raw) {
+        $raw = trim((string) $raw);
+        if ($raw === '' || !is_numeric($raw)) {
+            return null;
+        }
+        $val = (int)floor((float)$raw);
+        return $val > 0 ? $val : null;
     }
 
     public function storeItem() {
@@ -4206,12 +4240,66 @@ class WarehouseController {
         }
         $soh = round((float)$soh, 4);
 
+        $customerId = $this->parseCustomerIdInput($_POST['customer_id'] ?? '');
+        $conversion = $this->parseConversionInput($_POST['uom_conversion'] ?? '');
+        if (in_array($type, ['FG', 'SFG'], true) && $customerId === null) {
+            $_SESSION['error'] = 'Customer is required for Finished Good / Semi-Finished Good items.';
+            header('Location: ?controller=warehouse&action=items');
+            exit;
+        }
+        if (!in_array($type, ['FG', 'SFG'], true)) {
+            $customerId = null;
+        }
+
+        // Adopt flow: typing a code that already exists never creates a
+        // duplicate. Unassigned FG/SFG gets customer + conversion attached
+        // to the existing row; anything else is refused with a pointer to
+        // the edit modal.
+        $existing = $this->itemImportModel->getItemByCode($code);
+        if ($existing) {
+            if (in_array($existing['item_type'], ['FG', 'SFG'], true) && $customerId !== null) {
+                if ((int)($existing['customer_id'] ?? 0) !== 0 && $existing['customer_id'] !== null) {
+                    $custName = $this->customerName($existing['customer_id']);
+                    $_SESSION['error'] = "Item {$code} already exists and is assigned to " . ($custName ?: 'a customer') . ". Edit it instead of adding a duplicate.";
+                    header('Location: ?controller=warehouse&action=items');
+                    exit;
+                }
+                if ($this->itemImportModel->isReferencedByCustomerPos($existing['item_id'])) {
+                    $_SESSION['error'] = "Item {$code} is referenced by customer POs and cannot be reassigned here.";
+                    header('Location: ?controller=warehouse&action=items');
+                    exit;
+                }
+                $this->itemImportModel->updateItem((int)$existing['item_id'], [
+                    'item_description' => $description,
+                    'item_type' => $existing['item_type'],
+                    'item_uom' => $uom,
+                    'supplier_id' => $existing['supplier_id'] ?? null,
+                    'item_amount' => $existing['item_amount'] ?? 0,
+                    'customer_id' => $customerId,
+                    'uom_conversion' => $conversion,
+                ]);
+                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'warehouse', "Existing item adopted: {$code} assigned to customer + conversion set", null, [
+                    'customer_id' => $customerId,
+                    'uom_conversion' => $conversion,
+                    'item_uom' => $uom
+                ], 'item', (int)$existing['item_id']);
+                $_SESSION['success'] = "Existing item {$code} adopted — no duplicate created. Customer and conversion were attached to it.";
+                header('Location: ?controller=warehouse&action=items');
+                exit;
+            }
+            $_SESSION['error'] = "Item {$code} already exists (type " . ($existing['item_type'] ?: '—') . "). Edit it instead of adding a duplicate.";
+            header('Location: ?controller=warehouse&action=items');
+            exit;
+        }
+
         try {
             $itemId = $this->itemImportModel->createItem([
                 'item_code' => $code,
                 'item_description' => $description,
                 'item_type' => $type,
                 'item_uom' => $uom,
+                'customer_id' => $customerId,
+                'uom_conversion' => $conversion,
                 'soh' => $soh
             ]);
         } catch (\Exception $e) {
@@ -4225,6 +4313,8 @@ class WarehouseController {
             'item_description' => $description,
             'item_type' => $type,
             'item_uom' => $uom,
+            'customer_id' => $customerId,
+            'uom_conversion' => $conversion,
             'soh' => $soh
         ], 'item', (int)$itemId);
 
@@ -4276,6 +4366,23 @@ class WarehouseController {
             exit;
         }
 
+        // Customer + conversion (FG/SFG only; other types carry neither)
+        $customerId = $this->parseCustomerIdInput($_POST['customer_id'] ?? '');
+        $conversion = $this->parseConversionInput($_POST['uom_conversion'] ?? '');
+        $oldCustomerId = (int)($item['customer_id'] ?? 0) !== 0 ? (int)$item['customer_id'] : null;
+        if (!in_array($type, ['FG', 'SFG'], true)) {
+            $customerId = null;
+        } elseif ($customerId === null) {
+            $_SESSION['error'] = 'Customer is required for Finished Good / Semi-Finished Good items.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($customerId !== $oldCustomerId && $this->itemImportModel->isReferencedByCustomerPos($itemId)) {
+            $_SESSION['error'] = "Item {$item['item_code']} is referenced by customer POs — its customer cannot be changed.";
+            header('Location: ' . $back);
+            exit;
+        }
+
         $supplierRaw = trim($_POST['supplier_id'] ?? '');
         $supplierId = $supplierRaw === '' ? null : (int)$supplierRaw;
         // Passthrough of the stored primary supplier is accepted even if that
@@ -4305,7 +4412,9 @@ class WarehouseController {
             'item_type' => $type,
             'item_uom' => $uom,
             'supplier_id' => $supplierId,
-            'item_amount' => $price
+            'item_amount' => $price,
+            'customer_id' => $customerId,
+            'uom_conversion' => $conversion
         ]);
         // Price follows the newly saved default supplier's latest entry.
         $this->itemImportModel->syncItemAmount($itemId);
@@ -4316,9 +4425,11 @@ class WarehouseController {
             'warehouse',
             "Item updated: {$item['item_code']}",
             ['item_description' => $item['item_description'], 'item_type' => $item['item_type'], 'item_uom' => $item['item_uom'],
-             'supplier_id' => $item['supplier_id'] ?? null, 'item_amount' => $item['item_amount'] ?? 0],
+             'supplier_id' => $item['supplier_id'] ?? null, 'item_amount' => $item['item_amount'] ?? 0,
+             'customer_id' => $item['customer_id'] ?? null, 'uom_conversion' => $item['uom_conversion'] ?? null],
             ['item_description' => $description, 'item_type' => $type, 'item_uom' => $uom,
-             'supplier_id' => $supplierId, 'item_amount' => $price],
+             'supplier_id' => $supplierId, 'item_amount' => $price,
+             'customer_id' => $customerId, 'uom_conversion' => $conversion],
             'item',
             $itemId
         );

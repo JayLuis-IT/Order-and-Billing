@@ -13,6 +13,21 @@ class ItemImportModel extends BaseModel {
         return $stmt->fetch();
     }
 
+    /**
+     * True when the item appears on any non-removed customer PO — its
+     * customer assignment is then locked (PO/delivery joins key on it).
+     */
+    public function isReferencedByCustomerPos($itemId) {
+        $stmt = self::getConnection()->prepare("
+            SELECT 1 FROM purchase_order_items poi
+            JOIN purchase_orders po ON po.po_id = poi.po_id
+            WHERE poi.item_id = :item_id AND po.`remove` = 0
+            LIMIT 1
+        ");
+        $stmt->execute(['item_id' => (int)$itemId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
     public function createItem($data) {
         if ($this->getItemByCode($data['item_code'])) {
             throw new \Exception("Item code already exists.");
@@ -20,14 +35,16 @@ class ItemImportModel extends BaseModel {
 
         $conn = self::getConnection();
         $sql = "INSERT INTO {$this->table}
-                (item_code, item_description, item_type, item_uom, supplier_id, status, `remove`)
-                VALUES (:item_code, :item_description, :item_type, :item_uom, :supplier_id, 1, 0)";
+                (item_code, item_description, item_type, item_uom, customer_id, uom_conversion, supplier_id, status, `remove`)
+                VALUES (:item_code, :item_description, :item_type, :item_uom, :customer_id, :uom_conversion, :supplier_id, 1, 0)";
         $stmt = $conn->prepare($sql);
         $stmt->execute([
             'item_code' => $data['item_code'],
             'item_description' => $data['item_description'],
             'item_type' => $data['item_type'],
             'item_uom' => $data['item_uom'],
+            'customer_id' => !empty($data['customer_id']) ? (int)$data['customer_id'] : null,
+            'uom_conversion' => !empty($data['uom_conversion']) ? (int)$data['uom_conversion'] : null,
             'supplier_id' => !empty($data['supplier_id']) ? (int)$data['supplier_id'] : null
         ]);
         $itemId = $conn->lastInsertId();
@@ -105,22 +122,36 @@ class ItemImportModel extends BaseModel {
      *  item_code is immutable — it is denormalized into PO/receiving/LMR/MRP
      *  tables. item_amount is the item price (PO pricing / price list). */
     public function updateItem($itemId, $data) {
+        // customer_id / uom_conversion are optional keys: present = updated,
+        // absent = left untouched (R&D's copy of the page never sends them).
+        $extra = [];
+        $extraSql = '';
+        if (array_key_exists('customer_id', $data)) {
+            $extra['customer_id'] = $data['customer_id'];
+            $extraSql .= ', customer_id = :customer_id';
+        }
+        if (array_key_exists('uom_conversion', $data)) {
+            $extra['uom_conversion'] = $data['uom_conversion'];
+            $extraSql .= ', uom_conversion = :uom_conversion';
+        }
+
         $sql = "UPDATE {$this->table} SET
                     item_description = :item_description,
                     item_type = :item_type,
                     item_uom = :item_uom,
                     supplier_id = :supplier_id,
                     item_amount = :item_amount
+                    {$extraSql}
                 WHERE item_id = :item_id";
         $stmt = self::getConnection()->prepare($sql);
-        $stmt->execute([
+        $stmt->execute(array_merge([
             'item_id' => (int)$itemId,
             'item_description' => $data['item_description'],
             'item_type' => $data['item_type'],
             'item_uom' => $data['item_uom'],
             'supplier_id' => $data['supplier_id'] ?? null,
             'item_amount' => $data['item_amount'] ?? 0
-        ]);
+        ], $extra));
         return $stmt->rowCount() >= 0;
     }
 
