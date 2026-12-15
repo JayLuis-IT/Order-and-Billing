@@ -8,6 +8,7 @@ use App\Models\CustomerFinishedGoodModel;
 use App\Models\WarehouseModel;
 use App\Models\BackloadModel;
 use App\Models\CatalogModel;
+use App\Models\ItemImportModel;
 use App\Models\RawMaterialModel;
 use App\Models\BomModel;
 use App\Helpers\Pagination;
@@ -287,28 +288,70 @@ class AdminController {
 
     public function itemCreate() {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            $redirect = '?controller=admin&action=items';
+            $search = $_POST['filter_search'] ?? '';
+            $customerFilter = $_POST['filter_customer_id'] ?? '';
+            if ($search !== '' || $customerFilter !== '') {
+                $redirect .= '&search=' . urlencode($search) . '&customer_id=' . urlencode($customerFilter);
+            }
             try {
+                $code = trim($_POST['item_code'] ?? '');
+                $chosenCustomerId = !empty($_POST['customer_id']) ? (int) $_POST['customer_id'] : null;
+                $conversion = null;
+                if (isset($_POST['uom_conversion']) && $_POST['uom_conversion'] !== '' && is_numeric($_POST['uom_conversion'])) {
+                    $conv = (int) floor((float) $_POST['uom_conversion']);
+                    $conversion = $conv > 0 ? $conv : null;
+                }
+
+                // Duplicate / adopt detection against the raw items table
+                // (covers unassigned FGs the customer_finished_goods view hides).
+                $existing = (new ItemImportModel())->getItemByCode($code);
+                if ($existing) {
+                    $existingCustomerId = ($existing['customer_id'] !== null && (int) $existing['customer_id'] !== 0)
+                        ? (int) $existing['customer_id'] : null;
+                    if (in_array($existing['item_type'], ['FG', 'SFG'], true)) {
+                        if ($existingCustomerId !== null && $existingCustomerId === $chosenCustomerId) {
+                            throw new \Exception('Item code already exists for this customer.');
+                        }
+                        if ($existingCustomerId === null) {
+                            // Adopt: attach customer + conversion to the existing row
+                            // instead of creating a duplicate the BOMs/LMRs can't see.
+                            if ((new ItemImportModel())->isReferencedByCustomerPos((int) $existing['item_id'])) {
+                                throw new \Exception('Item ' . $code . ' is referenced by customer POs and cannot be reassigned here. Edit it instead.');
+                            }
+                            (new ItemImportModel())->updateItem((int) $existing['item_id'], [
+                                'item_description' => trim($_POST['item_description'] ?? ''),
+                                'item_type' => $existing['item_type'],
+                                'item_uom' => trim($_POST['item_uom'] ?? '') ?: ($existing['item_uom'] ?? 'PCS'),
+                                'supplier_id' => $existing['supplier_id'] ?? null,
+                                'item_amount' => $existing['item_amount'] ?? 0,
+                                'customer_id' => $chosenCustomerId,
+                                'uom_conversion' => $conversion,
+                            ]);
+                            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'admin', 'Adopted existing item: ' . $code . ' — customer and conversion attached, no duplicate created', null, [
+                                'customer_id' => $chosenCustomerId,
+                                'uom_conversion' => $conversion,
+                            ], 'item', (int) $existing['item_id']);
+                            $_SESSION['success'] = 'Existing item ' . $code . ' adopted — no duplicate created. Customer and conversion were attached to it.';
+                            header('Location: ' . $redirect);
+                            exit;
+                        }
+                        // Different customer → intentional multi-customer item:
+                        // fall through to the normal create below.
+                    } else {
+                        throw new \Exception('Item ' . $code . ' already exists (type ' . ($existing['item_type'] ?: '—') . ') and is not a Finished Good.');
+                    }
+                }
+
                 $result = $this->cfgModel->create($_POST);
                 if ($result) {
                     AuditModel::log($_SESSION['user_id'], 'CREATE', 'admin', 'Created item: ' . ($_POST['item_description'] ?? ''), null, ['item_code' => $_POST['item_code'] ?? '', 'description' => $_POST['item_description'] ?? ''], 'item', $result);
                     $_SESSION['success'] = 'Item created successfully';
-                    $search = $_POST['filter_search'] ?? '';
-                    $customerFilter = $_POST['filter_customer_id'] ?? '';
-                    $redirect = '?controller=admin&action=items';
-                    if ($search !== '' || $customerFilter !== '') {
-                        $redirect .= '&search=' . urlencode($search) . '&customer_id=' . urlencode($customerFilter);
-                    }
                     header('Location: ' . $redirect);
                     exit;
                 }
             } catch (\Exception $e) {
                 $_SESSION['error'] = $e->getMessage();
-                $search = $_POST['filter_search'] ?? '';
-                $customerFilter = $_POST['filter_customer_id'] ?? '';
-                $redirect = '?controller=admin&action=items';
-                if ($search !== '' || $customerFilter !== '') {
-                    $redirect .= '&search=' . urlencode($search) . '&customer_id=' . urlencode($customerFilter);
-                }
                 header('Location: ' . $redirect);
                 exit;
             }

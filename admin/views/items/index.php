@@ -89,18 +89,23 @@
                 <div class="modal-body">
                     <input type="hidden" name="filter_search" value="<?= htmlspecialchars($search ?? '') ?>">
                     <input type="hidden" name="filter_customer_id" value="<?= htmlspecialchars($customerFilter ?? '') ?>">
-                    <div class="mb-3"><label class="form-label">Item Code *</label><input type="text" name="item_code" class="form-control" required></div>
-                    <div class="mb-3"><label class="form-label">Description *</label><input type="text" name="item_description" class="form-control" required></div>
+                    <div class="position-relative">
+                        <label class="form-label">Item Code *</label>
+                        <input type="text" name="item_code" id="addItemCode" class="form-control" required autocomplete="off">
+                        <div id="addItemSuggest" class="list-group position-absolute shadow d-none" style="z-index:1070; max-height:220px; overflow-y:auto;"></div>
+                    </div>
+                    <div id="addItemAdoptBanner" class="alert alert-warning py-2 mb-3 small d-none"></div>
+                    <div class="mb-3"><label class="form-label">Description *</label><input type="text" name="item_description" id="addItemDescription" class="form-control" required autocomplete="off"></div>
                     <div class="mb-3">
                         <label class="form-label">Customer <span class="text-danger">*</span></label>
-                        <select name="customer_id" class="form-select filter-select" required>
+                        <select name="customer_id" id="addItemCustomer" class="form-select filter-select" required>
                             <option value="">Select Customer</option>
                             <?php foreach ($allCustomers as $c): ?>
                                 <option value="<?= $c['customer_id'] ?>"><?= htmlspecialchars($c['customer_name']) ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    <div class="mb-3"><label class="form-label">UOM</label><input type="text" class="form-control" name="item_uom" value="PCS"></div>
+                    <div class="mb-3"><label class="form-label">UOM</label><input type="text" class="form-control" name="item_uom" id="addItemUom" value="PCS"></div>
                     <div class="mb-3"><label class="form-label">Cases Conversion</label><input type="number" name="uom_conversion" id="add_uom_conversion" class="form-control" min="1" placeholder="e.g. 10 means 10 PCS = 1 CS"></div>
                 </div>
                 <div class="modal-footer">
@@ -170,5 +175,117 @@ document.getElementById('itemEditModal').addEventListener('show.bs.modal', funct
 document.getElementById('filterCustomer').addEventListener('change', function() {
     document.getElementById('hiddenCustomerFilter').value = this.value;
     document.getElementById('searchItem').closest('form').submit();
+});
+</script>
+
+<script>
+// Admin Add Item modal: type-ahead suggestions + adopt-existing-item mode.
+document.addEventListener('DOMContentLoaded', function() {
+    var addModalEl = document.getElementById('itemModal');
+    var codeInput = document.getElementById('addItemCode');
+    var descInput = document.getElementById('addItemDescription');
+    var custSel = document.getElementById('addItemCustomer');
+    var uomInput = document.getElementById('addItemUom');
+    var convInput = document.getElementById('add_uom_conversion');
+    var dropdown = document.getElementById('addItemSuggest');
+    var banner = document.getElementById('addItemAdoptBanner');
+    var saveBtn = addModalEl ? addModalEl.querySelector('button.btn-primary') : null;
+    if (!addModalEl || !codeInput) return;
+
+    var customerNames = <?= json_encode((object) array_column($allCustomers ?: [], 'customer_name', 'customer_id')) ?>;
+
+    var adoptItem = null;
+    var suggestTimer = null;
+
+    function escHtml(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+
+    function customerTag(id) {
+        return customerNames[String(id)] || ('Customer #' + id);
+    }
+
+    function setAdoptMode(item) {
+        adoptItem = item;
+        codeInput.value = item.item_code || '';
+        descInput.value = item.item_description || '';
+        codeInput.readOnly = true;
+        descInput.readOnly = true;
+        uomInput.value = item.item_uom || 'PCS';
+        convInput.value = item.uom_conversion || '';
+        custSel.value = item.customer_id ? String(item.customer_id) : '';
+        dropdown.classList.add('d-none');
+        banner.classList.remove('d-none', 'alert-danger', 'alert-warning');
+        if (item.customer_id && parseInt(item.customer_id, 10) > 0) {
+            banner.classList.add('alert-danger');
+            banner.innerHTML = '<strong>' + escHtml(item.item_code) + ' already exists for ' + escHtml(customerTag(item.customer_id)) + '.</strong> ' +
+                'Saving will create a <em>separate item row</em> under the customer you selected (same code, different customer — an intentional pattern). BOMs, LMRs and production lots of the existing row will NOT carry over. ' +
+                'Select the same customer to be blocked as a duplicate. <a href="#" id="adoptCancel">Not this item</a>';
+        } else {
+            banner.classList.add('alert-warning');
+            banner.innerHTML = '<strong>Existing item — will be adopted, not duplicated.</strong> Code and description are locked; set the Customer, UOM and Cases Conversion, then Save. <a href="#" id="adoptCancel">Not this item</a>';
+        }
+        var cancel = document.getElementById('adoptCancel');
+        if (cancel) cancel.addEventListener('click', function(e) {
+            e.preventDefault();
+            resetFields();
+        });
+    }
+
+    function resetFields() {
+        adoptItem = null;
+        codeInput.readOnly = false;
+        descInput.readOnly = false;
+        codeInput.value = '';
+        descInput.value = '';
+        custSel.value = '';
+        uomInput.value = 'PCS';
+        convInput.value = '';
+        banner.classList.add('d-none');
+        dropdown.classList.add('d-none');
+        if (saveBtn) saveBtn.disabled = false;
+    }
+
+    function hideDropdown() { dropdown.classList.add('d-none'); }
+
+    function fetchSuggestions(q) {
+        fetch('?controller=warehouse&action=searchItems&q=' + encodeURIComponent(q))
+            .then(function(r) { return r.json(); })
+            .then(function(items) {
+                dropdown.innerHTML = '';
+                if (!items || !items.length) { hideDropdown(); return; }
+                items.slice(0, 8).forEach(function(it) {
+                    var assigned = it.customer_id && parseInt(it.customer_id, 10) > 0;
+                    var b = document.createElement('button');
+                    b.type = 'button';
+                    b.className = 'list-group-item list-group-item-action py-1 px-2';
+                    b.innerHTML = '<strong>' + escHtml(it.item_code) + '</strong> — ' + escHtml(it.item_description) +
+                        ' <small class="' + (assigned ? 'text-muted' : 'text-warning fw-semibold') + '">' +
+                        (assigned ? escHtml(customerTag(it.customer_id)) : 'Unassigned') + '</small>';
+                    b.addEventListener('click', function() { setAdoptMode(it); });
+                    dropdown.appendChild(b);
+                });
+                dropdown.classList.remove('d-none');
+            })
+            .catch(function() { hideDropdown(); });
+    }
+
+    [codeInput, descInput].forEach(function(inp) {
+        inp.addEventListener('input', function() {
+            if (adoptItem) return;
+            clearTimeout(suggestTimer);
+            var q = inp.value.trim();
+            if (q.length < 1) { hideDropdown(); return; }
+            suggestTimer = setTimeout(function() { fetchSuggestions(q); }, 300);
+        });
+    });
+
+    document.addEventListener('click', function(e) {
+        if (!dropdown.contains(e.target) && e.target !== codeInput && e.target !== descInput) hideDropdown();
+    });
+
+    addModalEl.addEventListener('hidden.bs.modal', resetFields);
 });
 </script>
