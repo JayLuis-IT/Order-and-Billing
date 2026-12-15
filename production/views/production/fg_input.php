@@ -163,17 +163,12 @@ document.addEventListener('DOMContentLoaded', function() {
             lotSelect.appendChild(new Option('No LMR lots for this item', ''));
             return;
         }
-        // Closed ones stay visible but disabled; label is the lot number only.
+        // Closed lots are hidden entirely — the picker only offers open lots.
         var anyOpen = false;
         lots.forEach(function(lot) {
-            var label = lot.lot_number + (lot.closed ? ' [Closed]' : '');
-            var opt = new Option(label, lot.lot_number, false, false);
-            if (lot.closed) {
-                opt.disabled = true;
-            } else {
-                anyOpen = true;
-            }
-            lotSelect.appendChild(opt);
+            if (lot.closed) return;
+            anyOpen = true;
+            lotSelect.appendChild(new Option(lot.lot_number, lot.lot_number, false, false));
         });
         if (!anyOpen) {
             lotSelect.appendChild(new Option('— All lots closed for this item —', ''));
