@@ -90,9 +90,11 @@ function toggleLotStatusRow(chk) {
                 var openBadge = row.querySelector('.lot-open-badge');
                 var closedBadge = row.querySelector('.lot-closed-badge');
                 if (chk.checked) {
+                    if (closedBadge) closedBadge.textContent = 'Closed (manual)';
                     if (openBadge) openBadge.classList.add('d-none');
                     if (closedBadge) closedBadge.classList.remove('d-none');
                 } else {
+                    if (closedBadge) closedBadge.textContent = 'Closed';
                     if (openBadge) openBadge.classList.remove('d-none');
                     if (closedBadge) closedBadge.classList.add('d-none');
                 }
