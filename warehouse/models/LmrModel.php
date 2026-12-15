@@ -677,6 +677,35 @@ class LmrModel extends BaseModel {
         }
     }
 
+    /**
+     * Timestamp of the most recent CANCEL audit entry for this LMR
+     * (used to detect edits made after a cancellation).
+     */
+    public function getLastCancelTime($lmrId) {
+        $stmt = self::getConnection()->prepare("
+            SELECT created_at FROM audit_logs
+            WHERE action = 'CANCEL' AND target_type = 'lmr_order' AND target_id = :lmr_id
+            ORDER BY log_id DESC LIMIT 1
+        ");
+        $stmt->execute(['lmr_id' => intval($lmrId)]);
+        $at = $stmt->fetchColumn();
+        return ($at === false || $at === null) ? null : (string) $at;
+    }
+
+    /**
+     * Re-activate the operator's lot allocations after a cancel so a
+     * re-release issues the exact same lots (consumeMaterials reads
+     * status='active' rows only).
+     */
+    public function reactivateLotAllocations($lmrId) {
+        $pdo = self::getConnection();
+        $pdo->prepare("
+            UPDATE lmr_lot_allocations
+            SET status = 'active', updated_at = NOW()
+            WHERE lmr_id = :lmr_id AND status IN ('returned', 'cancelled')
+        ")->execute(['lmr_id' => intval($lmrId)]);
+    }
+
     public function deallocateMaterials($lmrId) {
         $pdo = self::getConnection();
 

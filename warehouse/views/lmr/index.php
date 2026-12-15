@@ -99,8 +99,8 @@
                                     <div class="btn-group btn-group-sm" role="group">
                                         <a href="?controller=lmr&action=printLmr&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" target="_blank" class="btn btn-outline-info" title="View Print Preview"><i class="bi bi-eye"></i></a>
                                         <a href="?controller=lmr&action=edit&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-primary">Edit</a>
-                                        <?php if (($lmr['lmr_status'] ?? '') === 'Planned'): ?>
-                                            <a href="?controller=lmr&action=release&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-success">Release LMR</a>
+                                        <?php if (in_array(($lmr['lmr_status'] ?? ''), ['Planned', 'Cancelled'], true)): ?>
+                                            <a href="?controller=lmr&action=release&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-success"><?= (($lmr['lmr_status'] ?? '') === 'Cancelled') ? 'Re-release LMR' : 'Release LMR' ?></a>
                                         <?php endif; ?>
                                         <?php if (($lmr['lmr_status'] ?? '') === 'Released'): ?>
                                             <a href="?controller=lmr&action=printLmr&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-dark" target="_blank">Print LMR</a>

@@ -5,7 +5,22 @@
                 <h5 class="mb-0"><i class="bi bi-exclamation-triangle me-2"></i>Confirm LMR Release</h5>
             </div>
             <div class="card-body">
-                <p class="mb-3">You are about to release the following LMR. This will change its status to <strong>Released</strong>.</p>
+                <p class="mb-3">You are about to <?= ($isReRelease ?? false) ? 're-release' : 'release' ?> the following LMR. This will change its status to <strong>Released</strong>.</p>
+
+                <?php if (!empty($isReRelease)): ?>
+                    <?php if (!empty($unchangedSinceCancel)): ?>
+                        <div class="alert alert-warning">
+                            <i class="bi bi-arrow-repeat me-1"></i>
+                            <strong>You are releasing this LMR again with the same quantity, lot allocations, and details — nothing was changed since it was cancelled.</strong>
+                            If it was cancelled accidentally, this is fine to release as-is. If you intended any changes (quantity, lots, dates), <a href="?controller=lmr&action=edit&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>">edit the LMR</a> before confirming.
+                        </div>
+                    <?php else: ?>
+                        <div class="alert alert-info">
+                            <i class="bi bi-info-circle me-1"></i>
+                            This LMR was <strong>edited after it was cancelled</strong> — review the details below before re-releasing.
+                        </div>
+                    <?php endif; ?>
+                <?php endif; ?>
 
                 <table class="table table-bordered mb-3">
                     <tr>
@@ -191,7 +206,7 @@
                     <form method="POST" action="?controller=lmr&action=releaseExecute">
                         <input type="hidden" name="lmr_id" value="<?= (int) ($lmr['lmr_id'] ?? 0) ?>">
                         <button type="submit" class="btn btn-success">
-                            <i class="bi bi-check-lg me-1"></i><?= $validation['valid'] ? 'Yes, Release LMR' : 'Force Release LMR' ?>
+                            <i class="bi bi-check-lg me-1"></i><?= $validation['valid'] ? (!empty($isReRelease) ? 'Yes, Re-release LMR' : 'Yes, Release LMR') : 'Force Release LMR' ?>
                         </button>
                     </form>
                     <a href="?controller=lmr&action=index" class="btn btn-secondary">
