@@ -2756,7 +2756,7 @@ class WarehouseController {
         $runIds = array_values(array_unique(array_filter(array_map(function ($o) {
             return (int) ($o['mrp_run_id'] ?? 0);
         }, $orders))));
-        $data['page_title'] = 'MRP Request';
+        $data['page_title'] = 'Purchasing PO';
         $data['orders'] = $orders;
         $data['filters'] = $filters;
         $data['tabCounts'] = $this->warehouseModel->getPurchasingTabCounts(true);
@@ -3231,11 +3231,19 @@ class WarehouseController {
 
             $n = (int) $result['line_count'];
             $audit = 'Purchasing PO created - group #' . $result['po_group_id'] . ' - ' . $n
-                . ' line(s) awaiting WHSE Admin approval.';
+                . ' line(s) awaiting System Admin approval.';
             $_SESSION['success'] = $audit;
             AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
-                null, ['status' => 'pending_whse_approval', 'po_group_id' => $result['po_group_id']],
+                null, ['status' => 'pending_admin_approval', 'po_group_id' => $result['po_group_id']],
                 'supplier_orders', null);
+            try {
+                NotificationHelper::create('po', 'Purchasing PO Awaiting System Admin',
+                    'Group #' . $result['po_group_id'] . ' - ' . $n
+                    . ' PO line(s) created; System Admin approval required before Receiving.',
+                    'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
+            } catch (\Exception $e) {
+                error_log('poDraft notification error: ' . $e->getMessage());
+            }
             // "Create and Print": jump straight to the data-only print overlay
             // (po_group_id doubles as the first line's supplier_order_id).
             if (!empty($_POST['open_print']) && !empty($result['po_group_id'])) {
@@ -3391,12 +3399,12 @@ class WarehouseController {
                 'po_id' => !empty($_POST['po_id']) ? intval($_POST['po_id']) : null,
             ]);
 
-            $_SESSION['success'] = 'Purchasing PO processed — saved as a PO draft awaiting WHSE Admin approval, then System Admin approval. It becomes Active for receiving after both.';
+            $_SESSION['success'] = 'Purchasing PO processed — saved as a PO draft awaiting System Admin approval. It becomes Active for receiving after the admin approval.';
             try {
-                NotificationHelper::create('po', 'PO Draft Awaiting WHSE Admin Approval',
+                NotificationHelper::create('po', 'Purchasing PO Awaiting System Admin',
                     'Procurement saved PO draft ' . (trim($_POST['po_ref'] ?? '') ?: ('#' . $id))
-                    . ' (' . $supplierName . ' — ' . formatQty($quantity) . ') which needs WHSE Admin approval first, then System Admin, before Receiving.',
-                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=approval', $_SESSION['user_id'] ?? null);
+                    . ' (' . $supplierName . ' — ' . formatQty($quantity) . ') which needs System Admin approval before Receiving.',
+                    'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
             } catch (\Exception $e) {
                 error_log('poDraft notification error: ' . $e->getMessage());
             }
@@ -3449,17 +3457,17 @@ class WarehouseController {
             ], $clean);
 
             $audit = 'MRP source processed as a group - run #' . $runId . ' - ' . $moved
-                . ' line(s) saved as pending_whse_approval drafts (WHSE Admin gate first).';
+                . ' line(s) saved as pending_admin_approval drafts (System Admin gate).';
             $_SESSION['success'] = $moved . ' line(s) processed for MRP run #' . $runId
-                . ' — saved as PO drafts awaiting WHSE Admin approval, then System Admin.';
+                . ' — saved as PO drafts awaiting System Admin approval.';
             AuditModel::log($_SESSION['user_id'], 'PROCESS', 'warehouse', $audit,
-                ['status' => 'requested'], ['status' => 'pending_whse_approval', 'mrp_run_id' => $runId],
+                ['status' => 'requested'], ['status' => 'pending_admin_approval', 'mrp_run_id' => $runId],
                 'mrp_run', $runId);
             try {
-                NotificationHelper::create('po', 'MRP PO Drafts Awaiting WHSE Admin',
+                NotificationHelper::create('po', 'Purchasing PO Awaiting System Admin',
                     'MRP run #' . $runId . ' — ' . $moved
-                    . ' PO draft line(s) saved by Procurement; WHSE Admin approval required first, then System Admin, before Receiving.',
-                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=approval', $_SESSION['user_id'] ?? null);
+                    . ' PO draft line(s) saved by Procurement; System Admin approval required before Receiving.',
+                    'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
             } catch (\Exception $e) {
                 error_log('mrpGroup notification error: ' . $e->getMessage());
             }
@@ -3496,12 +3504,12 @@ class WarehouseController {
 
           $_SESSION['success'] = count($orderIds) . ' requisition(s) consolidated into PO #'
             . $result['consolidated_id'] . ' (total qty '
-            . formatQty((float) $result['total_qty']) . ') - PENDING WHSE ADMIN APPROVAL first, then System Admin, before it becomes Active for receiving.';
+            . formatQty((float) $result['total_qty']) . ') - PENDING SYSTEM ADMIN APPROVAL before it becomes Active for receiving.';
           try {
-            NotificationHelper::create('po', 'PO Draft Awaiting WHSE Admin Approval',
+            NotificationHelper::create('po', 'Purchasing PO Awaiting System Admin',
               'Consolidated PO draft #' . $result['consolidated_id'] . ' (' . $supplierName . ' - '
-              . formatQty((float) $result['total_qty']) . ') needs WHSE Admin approval first, then System Admin, before Receiving.',
-              'warehouse', '?controller=warehouse&action=purchasingPo&tab=approval', $_SESSION['user_id'] ?? null);
+              . formatQty((float) $result['total_qty']) . ') needs System Admin approval before Receiving.',
+              'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
           } catch (\Exception $e) {
             error_log('poDraft notification error: ' . $e->getMessage());
           }

@@ -164,6 +164,11 @@ class LmrController {
             exit;
         }
 
+        // Bulk (SFG) vs FG workflow classification — derived server-side from
+        // the formulation parent item type, never trusted from the client.
+        $header['bom_type'] = $this->lmrModel->getBomTypeByCode($header['bom_code']);
+        $header['bulk_uom'] = $this->getBomParentUom($header['bom_code']);
+
         $allocs = $this->parseLotAllocations();
         if (!empty($allocs)) {
             $fgItemId = intval($this->lmrModel->getItemIdByBomCode($header['bom_code'] ?? ''));
@@ -185,6 +190,7 @@ class LmrController {
             if (!empty($allocs)) {
                 $this->lmrModel->saveLotAllocations($lmrId, $this->linkLotAllocationsToItemRows($lmrId, $allocs));
             }
+            $this->lmrModel->syncBulkLotRecord($lmrId, $header);
             if ($isAjax) {
                 header('Content-Type: application/json');
                 echo json_encode(['success' => true, 'redirect' => '?controller=lmr&action=index']);
@@ -329,6 +335,9 @@ class LmrController {
             exit;
         }
 
+        $header['bom_type'] = $this->lmrModel->getBomTypeByCode($header['bom_code']);
+        $header['bulk_uom'] = $this->getBomParentUom($header['bom_code']);
+
         $allocs = $this->parseLotAllocations();
         if (!empty($allocs)) {
             $fgItemId = intval($this->lmrModel->getItemIdByBomCode($header['bom_code'] ?? ''));
@@ -357,6 +366,7 @@ class LmrController {
             // that the fresh lot allocations are saved (release button does the same).
             if (($header['lmr_status'] ?? '') === 'Released' && !$this->lmrModel->isMaterialsConsumed($lmrId)) {
                 $this->lmrModel->consumeMaterials($lmrId);
+                $this->notifyQcBulkReleased($lmrId, $header['bom_type'] ?? 'FG', $header['lmr_number'] ?? '', $header['lot_number'] ?? '');
             }
             if ($isAjax) {
                 header('Content-Type: application/json');
@@ -384,6 +394,12 @@ class LmrController {
         $order = $this->lmrModel->findById($id);
         if (!$order) {
             $_SESSION['error'] = 'LMR not found.';
+            header('Location: ?controller=lmr&action=index');
+            exit;
+        }
+        // Released / Completed LMRs are locked — cancel first to edit.
+        if (in_array($order['lmr_status'] ?? '', ['Released', 'Completed'], true)) {
+            $_SESSION['error'] = 'LMR ' . htmlspecialchars($order['lmr_number']) . ' is ' . $order['lmr_status'] . ' and can no longer be edited. Cancel it first to make changes.';
             header('Location: ?controller=lmr&action=index');
             exit;
         }
@@ -536,6 +552,8 @@ class LmrController {
                 'lmr_order', $id
             );
         }
+
+        $this->notifyQcBulkReleased($id, $order['bom_type'] ?? 'FG', $order['lmr_number'] ?? '', $order['lot_number'] ?? '');
 
         $_SESSION['success'] = 'LMR ' . htmlspecialchars($order['lmr_number']) . ($isReRelease ? ' re-released' : ' released') . ' successfully. Materials issued to production from inventory.';
         header('Location: ?controller=lmr&action=index');
@@ -702,6 +720,64 @@ class LmrController {
             'breakdown' => $breakdown,
         ];
         $this->render('lmr/view', $data);
+    }
+
+    /**
+     * JSON: next auto-generated bulk lot number for a BOM
+     * ({BOM_CODE}-{MMDD}-{SERIAL}). GET ?controller=lmr&action=nextBulkLot&bom_code=
+     */
+    public function nextBulkLot() {
+        header('Content-Type: application/json');
+        try {
+            $bomCode = trim((string) ($_GET['bom_code'] ?? ''));
+            if ($bomCode === '') {
+                http_response_code(400);
+                echo json_encode(['error' => 'BOM code required']);
+                exit;
+            }
+            echo json_encode([
+                'bom_code' => $bomCode,
+                'lot_number' => $this->lmrModel->nextBulkLotNumber($bomCode),
+            ]);
+        } catch (\Exception $e) {
+            error_log('nextBulkLot error: ' . $e->getMessage());
+            http_response_code(500);
+            echo json_encode(['error' => 'Failed to generate bulk lot number']);
+        }
+        exit;
+    }
+
+    /** UOM of the formulation parent item (for the QTY({UOM}) label + bulk lot record). */
+    private function getBomParentUom($bomCode) {
+        try {
+            $stmt = \App\Core\BaseModel::getConnection()->prepare(
+                "SELECT i.item_uom FROM fg_boms b JOIN items i ON i.item_id = b.fg_item_id
+                 WHERE b.bom_code = :bom_code AND b.status = 'active' ORDER BY b.id ASC LIMIT 1"
+            );
+            $stmt->execute(['bom_code' => $bomCode]);
+            return $stmt->fetchColumn() ?: null;
+        } catch (\Exception $e) {
+            return null;
+        }
+    }
+
+    /** Ping QC when a Bulk (SFG) LMR is released — the lot awaits output QC. */
+    private function notifyQcBulkReleased($lmrId, $bomType, $lmrNumber, $lotNumber) {
+        if ($bomType !== 'BULK') {
+            return;
+        }
+        try {
+            \App\Helpers\NotificationHelper::create(
+                'qc',
+                'Bulk LMR Released',
+                'Bulk LMR ' . $lmrNumber . ' (lot ' . $lotNumber . ') was released — record the actual output quantity in the LMR Bulk tab.',
+                'qc',
+                '?controller=qc&action=lmrBulk',
+                $_SESSION['user_id'] ?? null
+            );
+        } catch (\Exception $e) {
+            error_log('notifyQcBulkReleased error: ' . $e->getMessage());
+        }
     }
 
     /**

@@ -208,8 +208,8 @@
                         <?php elseif ($o['status'] === 'pending_whse_approval'): ?>
                             <?php if (!empty($o['mrp_run_id'])): ?>
                                 <?php // MRP-source PO drafts: the Source separator carries
-                                      // View/Print and Approve/Reject lives inside the
-                                      // source View modal — no per-row buttons. ?>
+                                      // View/Print — no per-row buttons. Processed drafts
+                                      // go straight to the System Admin gate. ?>
                                 <span class="text-muted small">Use Source group buttons</span>
                             <?php else: ?>
                                 <?php
@@ -917,7 +917,7 @@ function openBatchProcessModal() {
                 </div>
                 <div class="modal-body">
                     <div class="alert alert-info py-2 small">
-                        Every requested line of this source is saved together as PO drafts and routed to WHSE Admin approval, then System Admin approval.
+                        Every requested line of this source is saved together as PO drafts and routed straight to System Admin approval.
                     </div>
                     <input type="hidden" name="mrp_run_id" id="mrpGroupProcRunId" value="">
                     <input type="hidden" name="lines" id="mrpGroupProcLines" value="[]">

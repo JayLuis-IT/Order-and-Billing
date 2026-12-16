@@ -9,6 +9,25 @@ function esc(s) {
      ##qcChecklistPanel). Hidden until data-checklist-hook is wired. -->
 <div id="qcChecklistPanel" class="d-none" data-checklist-hook="pending"></div>
 
+<!-- Tabs: the Inspection Queue (pending) and the QC Inspection Record
+     (approved/rejected history) live in separate tabs so their tables —
+     and their client-side pagination — never mix. -->
+<ul class="nav nav-tabs mb-3" role="tablist">
+    <li class="nav-item">
+        <button type="button" class="nav-link active" id="tabQueueBtn" data-rc-tab="queue">
+            <i class="bi bi-box-seam me-1"></i>Inspection Queue
+            <span class="badge bg-warning text-dark ms-1"><?= count($pendingQcItems ?? []) ?></span>
+        </button>
+    </li>
+    <li class="nav-item">
+        <button type="button" class="nav-link" id="tabRecordBtn" data-rc-tab="record">
+            <i class="bi bi-clock-history me-1"></i>QC Inspection Record
+            <span class="badge bg-secondary ms-1"><?= count($completedQcItems ?? []) ?></span>
+        </button>
+    </li>
+</ul>
+
+<div id="rcTabQueue" class="rc-tab-pane">
 <div class="card mb-4 shadow-sm border-0">
     <div class="card-header bg-light d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-box-seam me-2"></i>Receiving Inspection Queue</h5>
@@ -99,7 +118,10 @@ function esc(s) {
     </div>
 </div>
 
-<div class="card shadow-sm border-0 mt-4">
+</div><!-- /rcTabQueue -->
+
+<div id="rcTabRecord" class="rc-tab-pane d-none">
+<div class="card shadow-sm border-0">
     <div class="card-header bg-light d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-clock-history me-2"></i>QC Inspection Record</h5>
         <span class="badge bg-secondary"><?= count($completedQcItems ?? []) ?> recorded</span>
@@ -166,12 +188,34 @@ function esc(s) {
         </div>
     </div>
 </div>
+</div><!-- /rcTabRecord -->
 <?php require BASE_PATH . 'app/views/shared/po_view_modal.php'; ?>
 <?php $poEditContext = 'qc'; require BASE_PATH . 'app/views/shared/po_edit_modal.php'; ?>
 <?php $analysisFormAction = '?controller=qc&action=saveReceivingInspection'; ?>
 <?php require BASE_PATH . 'qc/views/analysis_report_form.php'; ?>
 <?php require BASE_PATH . 'qc/views/pm_report_form.php'; ?>
 <?php require BASE_PATH . 'app/views/shared/table_enhancer.php'; ?>
+
+<script>
+(function() {
+    // Tab switching: Inspection Queue / QC Inspection Record
+    var panes = {
+        queue: document.getElementById('rcTabQueue'),
+        record: document.getElementById('rcTabRecord')
+    };
+    document.querySelectorAll('[data-rc-tab]').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+            var which = this.dataset.rcTab;
+            document.querySelectorAll('[data-rc-tab]').forEach(function(b) {
+                b.classList.toggle('active', b === btn);
+            });
+            Object.keys(panes).forEach(function(k) {
+                panes[k].classList.toggle('d-none', k !== which);
+            });
+        });
+    });
+})();
+</script>
 
 <script>
 (function() {

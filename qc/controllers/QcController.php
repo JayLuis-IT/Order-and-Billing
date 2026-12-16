@@ -92,6 +92,90 @@ class QcController {
         $this->render('receiving_inspection', $data);
     }
 
+    // ─── LMR Bulk — released Bulk (SFG) LMR lots awaiting output QC ───────────
+
+    /** QC "LMR Bulk" tab: released Bulk LMRs awaiting/undergoing QC check. */
+    public function lmrBulk() {
+        $status = $_GET['status'] ?? 'pending';
+        if (!in_array($status, ['pending', 'approved', 'rejected', 'all'], true)) {
+            $status = 'pending';
+        }
+        $lots = $this->lmrModel()->getBulkLotsForQc($status);
+        $pendingCount = count($this->lmrModel()->getBulkLotsForQc('pending'));
+
+        $data = [
+            'page_title' => 'LMR Bulk',
+            'lots' => $lots,
+            'status' => $status,
+            'pendingCount' => $pendingCount,
+        ];
+        $this->render('lmr_bulk', $data);
+    }
+
+    /** QC records the actual output qty for a released Bulk LMR lot (approve/reject/reopen). */
+    public function saveBulkLotQc() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: ?controller=qc&action=lmrBulk');
+            exit;
+        }
+        $bulkLotId = intval($_POST['bulk_lot_id'] ?? 0);
+        $action = strtolower(trim((string) ($_POST['qc_action'] ?? '')));
+        $qtyActual = (float) ($_POST['qty_actual'] ?? 0);
+        $remarks = trim((string) ($_POST['remarks'] ?? ''));
+        try {
+            if ($action === 'approve') {
+                $result = $this->lmrModel()->approveBulkLot($bulkLotId, $qtyActual, $remarks ?: null);
+                AuditModel::log($_SESSION['user_id'], 'APPROVE', 'qc',
+                    "Bulk LMR QC approval — lot {$result['lot_number']} +{$result['qty']} to Bulk SOH",
+                    null, ['qty_actual' => $result['qty']], 'lmr_bulk_lot', $bulkLotId);
+                $_SESSION['success'] = 'Bulk lot ' . $result['lot_number'] . ' approved — ' . formatQty($result['qty']) . ' added to Bulk SOH.';
+                try {
+                    \App\Helpers\NotificationHelper::create(
+                        'production',
+                        'Bulk Lot Available',
+                        'Bulk lot ' . $result['lot_number'] . ' passed QC — ' . formatQty($result['qty']) . ' added to Bulk SOH and available for FG LMR allocation.',
+                        'warehouse',
+                        '?controller=warehouse&action=items',
+                        $_SESSION['user_id'] ?? null
+                    );
+                } catch (\Exception $e) {
+                    error_log('bulk lot warehouse notification: ' . $e->getMessage());
+                }
+            } elseif ($action === 'reject') {
+                $this->lmrModel()->rejectBulkLot($bulkLotId, $remarks ?: null);
+                AuditModel::log($_SESSION['user_id'], 'REJECT', 'qc',
+                    'Bulk LMR QC rejected — bulk lot #' . $bulkLotId,
+                    null, ['remarks' => $remarks], 'lmr_bulk_lot', $bulkLotId);
+                $_SESSION['success'] = 'Bulk lot rejected — no stock was posted.';
+            } else {
+                throw new \Exception('Unknown QC action.');
+            }
+        } catch (\Exception $e) {
+            $_SESSION['error'] = $e->getMessage();
+        }
+        header('Location: ?controller=qc&action=lmrBulk');
+        exit;
+    }
+
+    /** Re-open a rejected bulk lot for re-inspection. */
+    public function reopenBulkLot() {
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            try {
+                $this->lmrModel()->reopenBulkLot(intval($_POST['bulk_lot_id'] ?? 0));
+                $_SESSION['success'] = 'Bulk lot re-opened for re-inspection.';
+            } catch (\Exception $e) {
+                $_SESSION['error'] = $e->getMessage();
+            }
+        }
+        header('Location: ?controller=qc&action=lmrBulk');
+        exit;
+    }
+
+    /** Shared LmrModel access for the Bulk LMR actions. */
+    private function lmrModel(): \App\Models\LmrModel {
+        return new \App\Models\LmrModel();
+    }
+
     public function deliveryInspection() {
         $search = $_GET['search'] ?? '';
         $filterCustomer = $_GET['filter_customer'] ?? '';

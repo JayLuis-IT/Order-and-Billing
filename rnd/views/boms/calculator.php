@@ -4,17 +4,17 @@
         <input type="hidden" name="action" value="bomCalculator">
         <div>
             <label class="form-label fw-bold mb-1">Select BOM</label>
-            <select name="bom_id" class="form-select" style="min-width:340px" required>
+            <select name="bom_id" class="form-select" style="min-width:340px" required id="calcBomSelect">
                 <option value="">— Choose a BOM —</option>
                 <?php foreach ($boms as $b): ?>
-                <option value="<?= $b['id'] ?>" <?= ($selectedBomId == $b['id']) ? 'selected' : '' ?>>
+                <option value="<?= $b['id'] ?>" data-item-type="<?= htmlspecialchars($b['fg_item_type'] ?? 'FG') ?>" data-item-uom="<?= htmlspecialchars($b['fg_item_uom'] ?? '') ?>" <?= ($selectedBomId == $b['id']) ? 'selected' : '' ?>>
                     <?= htmlspecialchars(($b['bom_code'] ?? 'BOM') . ' — ' . $b['fg_name'] . ' (' . $b['fg_code'] . ')') ?>
                 </option>
                 <?php endforeach; ?>
             </select>
         </div>
         <div>
-            <label class="form-label fw-bold mb-1">Target Qty</label>
+            <label class="form-label fw-bold mb-1" id="targetQtyLabel"><span id="targetQtyLabelText">Target Qty</span></label>
             <input type="number" name="target_qty" class="form-control" style="width:180px"
                    min="0.01" step="any" required
                    value="<?= $targetQty !== null && $targetQty !== '' ? htmlspecialchars((string) $targetQty) : '' ?>">
@@ -32,7 +32,7 @@
         <div class="row">
             <div class="col-md-3"><strong>BOM:</strong> <code><?= htmlspecialchars($calcHeader['bom_code']) ?></code></div>
             <div class="col-md-4"><strong>Finished Good:</strong> <?= htmlspecialchars($calcHeader['fg_name']) ?></div>
-            <div class="col-md-2"><strong>Target Qty:</strong> <?= formatNum($calcHeader['target_qty']) ?> Pcs</div>
+            <div class="col-md-2"><strong><?= (($calcHeader['fg_item_type'] ?? 'FG') === 'SFG') ? 'Qty (' . htmlspecialchars($calcHeader['fg_item_uom'] ?? 'UOM') . '):' : 'Target Qty:' ?></strong> <?= formatNum($calcHeader['target_qty']) ?> <?= ($calcHeader['fg_item_type'] ?? 'FG') === 'SFG' ? htmlspecialchars($calcHeader['fg_item_uom'] ?? 'Pcs') : 'Pcs' ?></div>
             <div class="col-md-3"><strong>Fill Volume:</strong> <?= formatNum($calcHeader['fill_volume']) ?> <?= htmlspecialchars($calcHeader['uom']) ?></div>
         </div>
         <div class="row mt-2">
@@ -109,3 +109,23 @@
     </div>
 </div>
 <?php endif; ?>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var bomSelect = document.getElementById('calcBomSelect');
+    var labelText = document.getElementById('targetQtyLabelText');
+    if (!bomSelect || !labelText) return;
+
+    function applyLabel() {
+        var opt = bomSelect.options[bomSelect.selectedIndex] || null;
+        var type = opt && bomSelect.value ? (opt.getAttribute('data-item-type') || 'FG') : 'FG';
+        var uom = opt ? (opt.getAttribute('data-item-uom') || '') : '';
+        labelText.textContent = (type === 'SFG')
+            ? (uom ? ('QTY(' + uom + ')') : 'QTY(UOM)')
+            : 'Target Qty';
+    }
+
+    bomSelect.addEventListener('change', applyLabel);
+    applyLabel();
+});
+</script>

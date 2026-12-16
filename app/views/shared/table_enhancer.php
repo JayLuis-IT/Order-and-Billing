@@ -1,24 +1,37 @@
-<?php /* Shared table enhancement: MRP/transaction group separators + client-side pagination.
-   Auto-detects tables whose header has a REF / MRP / SOURCE column (separators) and
-   paginates any body with more than one page of rows. */ ?>
+<?php /* Shared table enhancement: MRP/transaction group separators.
+   Auto-detects tables whose header has a REF / MRP / SOURCE column and inserts
+   a separator row at each transaction-source boundary. NO pagination — every
+   table renders all of its rows so no data is ever cut across pages. */ ?>
 <style>
+    /* Source (group) separator row: light blue band that stands out from
+       Bootstrap's alternating row stripes. Bootstrap 5.3 paints cells from
+       CSS variables (--bs-table-bg / -bg-type / -hover-bg), so overriding
+       those vars on the row is the only reliable way to beat the zebra. */
+    tr.row-group-sep {
+        --bs-table-bg: #cfe4ff;
+        --bs-table-bg-type: #cfe4ff;
+        --bs-table-hover-bg: #cfe4ff;
+        --bs-table-striped-bg: #cfe4ff;
+        --bs-table-color-type: #1e3a5f;
+        --bs-table-striped-color: #1e3a5f;
+        --bs-table-hover-color: #1e3a5f;
+    }
     tr.row-group-sep td {
-        background: #eef3fb;
+        background: #cfe4ff !important;
         border-left: 3px solid #0d6efd;
+        border-bottom: 1px solid #9ec1f0;
         font-size: .78rem;
-        padding: .4rem .75rem;
-        color: #41506b;
+        padding: .45rem .75rem;
+        color: #1e3a5f;
+        font-weight: 600;
+        letter-spacing: .01em;
     }
     tr.row-group-sep td i { color: #0d6efd; }
+    tr.row-group-sep td strong { color: #10457f; }
     tr.row-group-sep td .badge { vertical-align: middle; margin-right: .5rem; }
-    .table-enhancer-pager { padding: .65rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; border-top: 1px solid #eceff4; }
-    .table-enhancer-pager .pagination { margin: 0; }
-    .table-enhancer-info { font-size: .8rem; color: #77808f; }
 </style>
 <script>
 (function() {
-    var PER_PAGE = 10;
-
     function findSourceCol(table) {
         var headRow = table.tHead && table.tHead.rows[0];
         if (!headRow) return -1;
@@ -33,7 +46,13 @@
         var sep = document.createElement('tr');
         sep.className = 'row-group-sep';
         var td = sep.insertCell(-1);
-        td.colSpan = table.tHead.rows[0].cells.length;
+        // Span the widest row in the table so the highlight band covers the
+        // full line even when data rows carry more cells than the header.
+        var cols = table.tHead ? table.tHead.rows[0].cells.length : 0;
+        Array.prototype.forEach.call(table.tBodies[0].rows, function(r) {
+            if (r.cells.length > cols) cols = r.cells.length;
+        });
+        td.colSpan = cols || 1;
         td.innerHTML = '<i class="bi bi-diagram-3 me-1"></i>Source: <strong>' + key.replace(/</g, '&lt;') + '</strong>';
         // Pages can register per-source action buttons (e.g. View / Process
         // for a whole MRP group) in window.TABLE_GROUP_ACTIONS[sourceKey].
@@ -75,83 +94,17 @@
                 : '';
         });
 
-        // 1 · Static separators — every highest-cost-change group boundary gets a bar
-        // (kept when a group is small enough for a single page; re-built per page below)
-        var needsPagination = dataRows.length > PER_PAGE;
-        if (!needsPagination) {
-            if (srcCol >= 0 && dataRows.length >= 2) {
-                var prevKey = null;
-                dataRows.forEach(function(r) {
-                    if (r.__key && r.__key !== prevKey) {
-                        r.parentNode.insertBefore(makeSep(r.__key, table), r);
-                    }
-                    prevKey = r.__key;
-                });
-            }
-            return;
-        }
-
-        // 2 · Pagination (client-side), rebuilding group separators per page
-        var pages = [], cur = [];
-        dataRows.forEach(function(r) {
-            if (cur.length >= PER_PAGE) { pages.push(cur); cur = []; }
-            cur.push(r);
-        });
-        if (cur.length) pages.push(cur);
-        var currentPage = 0;
-
-        function renderPage() {
-            dataRows.forEach(function(r) { r.style.display = 'none'; });
-            Array.prototype.slice.call(tbody.querySelectorAll('tr.row-group-sep')).forEach(function(s) { s.remove(); });
+        // Static separators at every group boundary — all rows stay visible
+        // (no pagination, no data ever cut across pages).
+        if (srcCol >= 0 && dataRows.length >= 2) {
             var prevKey = null;
-            (pages[currentPage] || []).forEach(function(r) {
-                if (srcCol >= 0 && r.__key && r.__key !== prevKey) {
+            dataRows.forEach(function(r) {
+                if (r.__key && r.__key !== prevKey) {
                     r.parentNode.insertBefore(makeSep(r.__key, table), r);
                 }
                 prevKey = r.__key;
-                r.style.display = '';
-            });
-            info.textContent = 'Showing ' + (currentPage * PER_PAGE + 1) + '–' +
-                Math.min((currentPage + 1) * PER_PAGE, dataRows.length) + ' of ' + dataRows.length + ' rows' +
-                (srcCol >= 0 ? ' · grouped per transaction source' : '');
-            Array.prototype.forEach.call(pagerUl.children, function(li, idx) {
-                if (idx === 0) li.classList.toggle('disabled', currentPage === 0);
-                else if (idx === pagerUl.children.length - 1) li.classList.toggle('disabled', currentPage === pages.length - 1);
-                else li.classList.toggle('active', (idx - 1) === currentPage);
             });
         }
-
-        var pagerUl = document.createElement('ul');
-        pagerUl.className = 'pagination pagination-sm mb-0';
-        function addPagerLi(label) {
-            var li = document.createElement('li');
-            li.className = 'page-item';
-            var a = document.createElement('a');
-            a.className = 'page-link';
-            a.href = 'javascript:void(0)';
-            a.innerHTML = label;
-            li.appendChild(a);
-            pagerUl.appendChild(li);
-            return li;
-        }
-        var prevLi = addPagerLi('&laquo;');
-        prevLi.addEventListener('click', function() { if (currentPage > 0) { currentPage--; renderPage(); } });
-        pages.forEach(function(_, i) {
-            var li = addPagerLi(String(i + 1));
-            li.addEventListener('click', function() { currentPage = i; renderPage(); });
-        });
-        var nextLi = addPagerLi('&raquo;');
-        nextLi.addEventListener('click', function() { if (currentPage < pages.length - 1) { currentPage++; renderPage(); } });
-
-        var pagerWrap = document.createElement('div');
-        pagerWrap.className = 'table-enhancer-pager';
-        var info = document.createElement('span');
-        info.className = 'table-enhancer-info';
-        pagerWrap.appendChild(info);
-        pagerWrap.appendChild(pagerUl);
-        var cardBody = table.closest('.table-responsive').parentNode;
-        cardBody.appendChild(pagerWrap);
-        renderPage();
     }
 
     document.addEventListener('DOMContentLoaded', function() {

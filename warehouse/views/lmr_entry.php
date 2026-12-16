@@ -131,7 +131,7 @@
                 <select name="bom_code" id="bomCode" class="form-select filter-select" required data-selected-bom="<?= htmlspecialchars($lmr['bom_code'] ?? '') ?>">
                     <option value="">Select customer to load formulations</option>
                     <?php foreach ($boms ?? [] as $bom): ?>
-                        <option value="<?= htmlspecialchars($bom['bom_code']) ?>" data-item-id="<?= htmlspecialchars($bom['fg_item_id']) ?>" data-item-code="<?= htmlspecialchars($bom['item_code'] ?? '') ?>" data-item-description="<?= htmlspecialchars($bom['item_description'] ?? '') ?>" data-customer-id="<?= htmlspecialchars($bom['customer_id'] ?? '') ?>">
+                        <option value="<?= htmlspecialchars($bom['bom_code']) ?>" data-item-id="<?= htmlspecialchars($bom['fg_item_id']) ?>" data-item-code="<?= htmlspecialchars($bom['item_code'] ?? '') ?>" data-item-description="<?= htmlspecialchars($bom['item_description'] ?? '') ?>" data-customer-id="<?= htmlspecialchars($bom['customer_id'] ?? '') ?>" data-bom-type="<?= (($bom['bom_item_type'] ?? '') === 'SFG') ? 'BULK' : 'FG' ?>" data-bom-uom="<?= htmlspecialchars($bom['bom_item_uom'] ?? ($bom['bom_uom'] ?? '')) ?>">
                             <?= htmlspecialchars($bom['bom_code']) ?>
                         </option>
                     <?php endforeach; ?>
@@ -146,7 +146,7 @@
                 <input type="text" name="item_description" id="headerItemDescription" class="form-control" readonly placeholder="Auto-fills from formulation" value="<?= htmlspecialchars($lmr['item_description'] ?? '') ?>">
             </div>
             <div class="col-md-4">
-                <label class="form-label fw-semibold">Qty Ordered <span class="text-danger">*</span></label>
+                <label class="form-label fw-semibold" id="qtyOrderedLabel"><span id="qtyOrderedLabelText">Qty Ordered</span> <span class="text-danger">*</span></label>
                 <input type="number" name="qty_ordered" id="headerQtyOrdered" class="form-control" placeholder="Required" value="<?= htmlspecialchars($lmr['qty_ordered'] ?? '') ?>" min="0.01" step="any" required>
             </div>
             <div class="col-md-4">
@@ -155,7 +155,7 @@
             </div>
             <div class="col-md-4">
                 <label class="form-label fw-semibold">Lot Number <span class="text-danger">*</span></label>
-                <input type="text" name="lot_number" class="form-control" placeholder="Enter lot number" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>" required>
+                <input type="text" name="lot_number" id="lotNumber" class="form-control" placeholder="Enter lot number" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>" required>
             </div>
             <div class="col-md-4">
                 <label class="form-label fw-semibold">Date Started</label>
@@ -255,6 +255,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const headerItemCode = document.getElementById('headerItemCode');
     const headerItemDescription = document.getElementById('headerItemDescription');
     const headerQtyOrdered = document.getElementById('headerQtyOrdered');
+    const qtyOrderedLabelText = document.getElementById('qtyOrderedLabelText');
+    const lotNumberInput = document.getElementById('lotNumber');
     const bomStatusAlert = document.getElementById('bomStatusAlert');
     const bomComponentPreview = document.getElementById('bomComponentPreview');
     const bomComponentBody = document.getElementById('bomComponentBody');
@@ -486,10 +488,55 @@ document.addEventListener('DOMContentLoaded', function () {
 
     customerSelect.addEventListener('change', populateCustomerName);
 
+    // ---------- Bulk (SFG) vs FG BOM behavior ----------
+    function currentBomMeta() {
+        var opt = bomCodeSelect.options[bomCodeSelect.selectedIndex] || null;
+        if (!opt || !bomCodeSelect.value) return null;
+        return {
+            code: bomCodeSelect.value,
+            type: opt.getAttribute('data-bom-type') || 'FG',
+            uom: opt.getAttribute('data-bom-uom') || ''
+        };
+    }
+
+    function applyBomTypeBehavior() {
+        var meta = currentBomMeta();
+        if (meta && meta.type === 'BULK') {
+            qtyOrderedLabelText.textContent = meta.uom ? ('QTY(' + meta.uom + ')') : 'QTY(UOM)';
+            // Auto-fill the {BOM_CODE}-{MMDD}-{SERIAL} lot number per BOM.
+            // Only when the field is empty or was auto-filled earlier — a
+            // manually typed lot (or an existing saved one) is kept.
+            var lotVal = (lotNumberInput.value || '').trim();
+            var isAuto = lotNumberInput.dataset.bulkAuto === '1';
+            if (lotVal === '' || isAuto) {
+                fetch('?controller=lmr&action=nextBulkLot&bom_code=' + encodeURIComponent(meta.code), {
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                })
+                    .then(function (r) { return r.json(); })
+                    .then(function (data) {
+                        if (data && data.lot_number) {
+                            lotNumberInput.value = data.lot_number;
+                            lotNumberInput.dataset.bulkAuto = '1';
+                        }
+                    })
+                    .catch(function () { /* keep manual entry */ });
+            }
+        } else {
+            qtyOrderedLabelText.textContent = 'Qty Ordered';
+            delete lotNumberInput.dataset.bulkAuto;
+        }
+    }
+
+    lotNumberInput.addEventListener('input', function () {
+        // Manual edit always wins — stop treating the value as auto-generated
+        delete lotNumberInput.dataset.bulkAuto;
+    });
+
     bomCodeSelect.addEventListener('change', function () {
         var opt = this.options[this.selectedIndex];
         headerItemCode.value = this.value ? (opt.getAttribute('data-item-code') || '') : '';
         headerItemDescription.value = this.value ? (opt.getAttribute('data-item-description') || '') : '';
+        applyBomTypeBehavior();
         refreshHeaderBomBreakdown();
     });
 
@@ -908,6 +955,13 @@ document.addEventListener('DOMContentLoaded', function () {
         var initOpt = bomCodeSelect.options[bomCodeSelect.selectedIndex];
         headerItemCode.value = initOpt ? (initOpt.getAttribute('data-item-code') || '') : '';
         headerItemDescription.value = initOpt ? (initOpt.getAttribute('data-item-description') || '') : '';
+        // Saved BULK LMRs restore their QTY(uom) label (existing lot kept).
+        if ((<?= json_encode($lmr['bom_type'] ?? 'FG') ?>) === 'BULK') {
+            var initUom = initOpt ? (initOpt.getAttribute('data-bom-uom') || '') : '';
+            qtyOrderedLabelText.textContent = initUom ? ('QTY(' + initUom + ')') : 'QTY(UOM)';
+        } else {
+            applyBomTypeBehavior();
+        }
         refreshHeaderBomBreakdown();
     }
 });

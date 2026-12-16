@@ -446,6 +446,8 @@ class RndController {
                     'bom_code' => $bom['bom_code'],
                     'fg_code' => $bom['fg_code'],
                     'fg_name' => $bom['fg_name'],
+                    'fg_item_type' => $bom['fg_item_type'] ?? 'FG',
+                    'fg_item_uom' => $bom['fg_item_uom'] ?? null,
                     'fill_volume' => $fillVolume,
                     'uom' => $uom,
                     'batch_unit_divisor' => $divisor,

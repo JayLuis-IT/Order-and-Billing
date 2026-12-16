@@ -1,12 +1,9 @@
--- Manufacturing Management System Database Schema
--- Generated from the live `manufacturing_mgmt` database on 2026-12-09 (MariaDB 10.4.32).
+﻿-- Manufacturing Management System Database Schema
+-- Generated from the live `manufacturing_mgmt` database on 2026-12-16 (MariaDB 10.4.32).
 -- Regenerate with:
 --   mysqldump -u root --no-data --skip-add-drop-table --routines=FALSE --triggers=FALSE manufacturing_mgmt
 -- Normalized for repo use: CREATE TABLE IF NOT EXISTS, AUTO_INCREMENT counters stripped,
 -- DEFINER removed, temporary view placeholders removed (file can be re-run safely).
-
-CREATE DATABASE IF NOT EXISTS manufacturing_mgmt;
-USE manufacturing_mgmt;
 -- MariaDB dump 10.19  Distrib 10.4.32-MariaDB, for Win64 (AMD64)
 --
 -- Host: localhost    Database: manufacturing_mgmt
@@ -110,6 +107,21 @@ CREATE TABLE IF NOT EXISTS `backloads` (
   CONSTRAINT `backloads_ibfk_3` FOREIGN KEY (`poi_id`) REFERENCES `purchase_order_items` (`poi_id`),
   CONSTRAINT `backloads_ibfk_4` FOREIGN KEY (`lot_id`) REFERENCES `production_lots` (`lot_id`),
   CONSTRAINT `backloads_ibfk_5` FOREIGN KEY (`backloaded_by`) REFERENCES `users` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `bom_lot_serials`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `bom_lot_serials` (
+  `bom_code` varchar(50) NOT NULL,
+  `mmdd` char(4) NOT NULL,
+  `last_serial` smallint(6) NOT NULL DEFAULT 0,
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`bom_code`,`mmdd`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
@@ -426,6 +438,34 @@ CREATE TABLE IF NOT EXISTS `items` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `lmr_bulk_lots`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `lmr_bulk_lots` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `lmr_id` int(11) NOT NULL,
+  `bom_code` varchar(50) DEFAULT NULL,
+  `item_id` int(11) DEFAULT NULL,
+  `lot_number` varchar(100) NOT NULL,
+  `qty_requested` decimal(15,4) NOT NULL DEFAULT 0.0000,
+  `qty_actual` decimal(15,4) DEFAULT NULL,
+  `uom` varchar(50) DEFAULT NULL,
+  `qc_status` enum('pending_qc','approved','rejected') NOT NULL DEFAULT 'pending_qc',
+  `qc_user_id` int(11) DEFAULT NULL,
+  `qc_remarks` text DEFAULT NULL,
+  `approved_at` datetime DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_bulk_lot_lmr` (`lmr_id`),
+  KEY `idx_bulk_lot_status` (`qc_status`),
+  CONSTRAINT `fk_bulk_lot_lmr` FOREIGN KEY (`lmr_id`) REFERENCES `lmr_orders` (`lmr_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `lmr_lot_allocations`
 --
 
@@ -507,6 +547,7 @@ CREATE TABLE IF NOT EXISTS `lmr_orders` (
   `item_code` varchar(50) DEFAULT NULL,
   `item_description` varchar(255) DEFAULT NULL,
   `qty_ordered` decimal(15,2) DEFAULT NULL,
+  `bom_type` varchar(10) NOT NULL DEFAULT 'FG',
   `created_by` int(11) DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -1543,3 +1584,4 @@ SET character_set_client = @saved_cs_client;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
+-- Dump completed on 2026-12-16  8:28:39
