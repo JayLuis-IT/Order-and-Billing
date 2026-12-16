@@ -1,5 +1,5 @@
 -- Manufacturing Management System Database Schema
--- Generated from the live `manufacturing_mgmt` database on 2026-12-14 (MariaDB 10.4.32).
+-- Generated from the live `manufacturing_mgmt` database on 2026-12-16 (MariaDB 10.4.32).
 -- Regenerate with:
 --   mysqldump -u root --no-data --skip-add-drop-table --routines=FALSE --triggers=FALSE manufacturing_mgmt
 -- Normalized for repo use: CREATE TABLE IF NOT EXISTS, AUTO_INCREMENT counters stripped,
@@ -7,6 +7,7 @@
 
 CREATE DATABASE IF NOT EXISTS manufacturing_mgmt;
 USE manufacturing_mgmt;
+
 -- MariaDB dump 10.19  Distrib 10.4.32-MariaDB, for Win64 (AMD64)
 --
 -- Host: localhost    Database: manufacturing_mgmt
@@ -119,20 +120,6 @@ CREATE TABLE IF NOT EXISTS `backloads` (
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
-/*!50001 CREATE VIEW `customer_finished_goods` AS SELECT
- 1 AS `item_id`,
-  1 AS `item_code`,
-  1 AS `item_description`,
-  1 AS `item_type`,
-  1 AS `customer_id`,
-  1 AS `item_uom`,
-  1 AS `uom_conversion`,
-  1 AS `item_size`,
-  1 AS `item_amount`,
-  1 AS `date_created`,
-  1 AS `status`,
-  1 AS `remove`,
-  1 AS `last_update` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -182,6 +169,7 @@ CREATE TABLE IF NOT EXISTS `deliveries` (
   `delivery_quantity` int(11) DEFAULT 0,
   `old_quantity` text DEFAULT NULL,
   `dr_number` varchar(50) DEFAULT NULL COMMENT 'Delivery Receipt number',
+  `pallet_count` int(11) DEFAULT NULL,
   `si_number` varchar(50) DEFAULT NULL,
   `plate_number` varchar(50) DEFAULT NULL,
   `vehicle_type` varchar(50) DEFAULT NULL,
@@ -1454,17 +1442,6 @@ CREATE TABLE IF NOT EXISTS `users` (
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
-/*!50001 CREATE VIEW `view_inventory_status` AS SELECT
- 1 AS `item_id`,
-  1 AS `item_code`,
-  1 AS `item_description`,
-  1 AS `item_type`,
-  1 AS `item_uom`,
-  1 AS `reorder_level`,
-  1 AS `total_soh`,
-  1 AS `total_allocated`,
-  1 AS `available_stock`,
-  1 AS `inventory_status` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -1473,12 +1450,6 @@ SET character_set_client = @saved_cs_client;
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
-/*!50001 CREATE VIEW `vw_lmr_available_stock` AS SELECT
- 1 AS `item_id`,
-  1 AS `site_code`,
-  1 AS `lot_number`,
-  1 AS `available_qty`,
-  1 AS `last_updated` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -1544,4 +1515,4 @@ SET character_set_client = @saved_cs_client;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-14 10:15:40
+-- Dump completed on 2026-12-16 14:00:54
