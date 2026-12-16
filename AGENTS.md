@@ -52,7 +52,7 @@ uploads/       - Receipt files (finance module)
 ## Approval flows
 - MRP runs (2 gates): PPIC saves → WHSE Admin → System Admin → released to Procurement (`supplier_orders.status` `pending_whse_approval` → `pending_sysadmin_approval` → `requested`; stock reserved at the System Admin release). Zero-lacking runs: `mrp_runs.approval_status` `pending_whse_approval` → `pending_sysadmin_approval` → `approved`
 - QC Admin does NOT gate runs (old MRP Check page retired/blocked — `qc&action=mrpCheck` redirects); QC inspects raw material at **Receiving Inspection** before stock is added
-- PO drafts (manual cart + MRP group process + batch, all identical): `pending_whse_approval` (WHSE Admin) → `pending_admin_approval` (System Admin, Approvals hub) → `pending` (Active for receiving). `po_group_id` discriminates processed PO drafts (set) from born MRP requisition rows awaiting the run's own WHSE gate (NULL)
+- PO drafts (manual cart + MRP group process + batch, all identical): `pending_admin_approval` (System Admin, Approvals hub) → `pending` (Active for receiving). Processed PO drafts skip the WHSE Admin gate — only born MRP run requisitions carry the WHSE gate. `po_group_id` discriminates processed PO drafts (set) from born MRP requisition rows awaiting the run's own WHSE gate (NULL)
 - MRP / Purchasing PO separation is enforced in `WarehouseModel`: run gates (`getMrpApprovalRuns`, `decideMrpRun`, `approve/rejectMrpRequisition`) act only on rows with `po_group_id IS NULL` — processed PO drafts can never re-enter an MRP approval queue or be run-approved (a past leak double-approved run #35)
 
 ## Database

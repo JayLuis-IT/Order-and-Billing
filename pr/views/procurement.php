@@ -1,7 +1,7 @@
 <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
     <div class="alert alert-info py-2 small mb-0 flex-grow-1">
         <i class="bi bi-info-circle me-1"></i>
-        <strong>PO transactions</strong> created from a <strong>PRF</strong> or <strong>MRP</strong> source — print any line, or open the attached signed source PRF. Quote &amp; approve PRFs on the Purchase Request Form page; approval flow (Pending WHSE → System Admin → Active → Received) is tracked on the MRP Request page.
+        <strong>PO transactions</strong> created from a <strong>PRF</strong> or <strong>MRP</strong> source — print any line, or open the attached signed source PRF. Quote &amp; approve PRFs on the Purchase Request Form page; approval flow (Pending WHSE → System Admin → Active → Received) is tracked on the Purchasing PO page.
     </div>
     <?php if ($canCreatePo ?? false): ?>
     <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#createPoModal">

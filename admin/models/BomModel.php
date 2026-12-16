@@ -26,7 +26,8 @@ class BomModel extends BaseModel {
     }
 
     public function getAll() {
-        $sql = "SELECT b.*, i.item_code AS fg_code, i.item_description AS fg_name
+        $sql = "SELECT b.*, i.item_code AS fg_code, i.item_description AS fg_name,
+                       i.item_type AS fg_item_type, i.item_uom AS fg_item_uom
                 FROM {$this->table} b
                 JOIN items i ON b.fg_item_id = i.item_id AND i.`remove` = 0
                 ORDER BY b.id DESC";
@@ -36,7 +37,8 @@ class BomModel extends BaseModel {
     }
 
     public function getById($id) {
-        $sql = "SELECT b.*, i.item_code AS fg_code, i.item_description AS fg_name
+        $sql = "SELECT b.*, i.item_code AS fg_code, i.item_description AS fg_name,
+                       i.item_type AS fg_item_type, i.item_uom AS fg_item_uom
                 FROM {$this->table} b
                 JOIN items i ON b.fg_item_id = i.item_id AND i.`remove` = 0
                 WHERE b.id = :id";

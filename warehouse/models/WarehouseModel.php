@@ -573,7 +573,7 @@ class WarehouseModel extends BaseModel {
     /**
      * Supplier options behind the Purchasing PO modals' supplier dropdown.
      * Reads the suppliers master (Supplier Management page in System Admin /
-     * R&D) â€” only active, non-deleted rows, so deactivating a supplier
+     * R&D) — only active, non-deleted rows, so deactivating a supplier
      * removes it from the dropdown without touching old POs (their
      * supplier_name is stored denormalized). Both the purchasingPo view
      * (server-rendered options) and WarehouseController::getSuppliers()
@@ -2528,7 +2528,7 @@ class WarehouseModel extends BaseModel {
             $conn->prepare("DELETE FROM production_reports WHERE history_id = :history_id")
                 ->execute(['history_id' => $history_id]);
 
-            // SOH cascade â€” when the item changed, revert the produced qty on the
+            // SOH cascade — when the item changed, revert the produced qty on the
             // OLD item's stock row and credit it to the NEW item's row (upsert)
             if ($item_changed) {
                 $conn->prepare("UPDATE inventory_balances SET qty_on_hand = qty_on_hand - :qty
@@ -2551,7 +2551,7 @@ class WarehouseModel extends BaseModel {
                 $effectiveLot = $new_lot_number;
 
                 // Re-point every active lot row of the edited lot to this record's
-                // PO line under the NEW item â€” production_lots IS the
+                // PO line under the NEW item — production_lots IS the
                 // delivery-availability source, so Deliveries sees the lot for the
                 // right item right away.
                 $conn->prepare("UPDATE production_lots
@@ -2704,8 +2704,8 @@ class WarehouseModel extends BaseModel {
             }
         }
 
-        // Consumption from OTHER deliveries keyed by (item_code, lot_number) â€” the
-        // immutable lot identity â€” so delivered counting cannot drift from lot_id churn
+        // Consumption from OTHER deliveries keyed by (item_code, lot_number) — the
+        // immutable lot identity — so delivered counting cannot drift from lot_id churn
         $deliveredStmt = $conn->prepare("SELECT lot_items FROM deliveries WHERE `remove` = 0 AND delivery_id != :delivery_id AND lot_items IS NOT NULL");
         $deliveredStmt->execute(['delivery_id' => $delivery_id ?: 0]);
         $consumed = [];
@@ -3836,13 +3836,13 @@ class WarehouseModel extends BaseModel {
     }
 
     /**
-     * Lots master list for the Production "Lots" tab â€” one row per
+     * Lots master list for the Production "Lots" tab — one row per
      * (item, lot) production group, restricted to LMR-SOURCED lots only:
      * the lot must map to a Released LMR record (job order + target).
      * Legacy or manually typed lots without an LMR link are excluded.
      *
      * Columns: item info, job order (Released LMR reference), LMR target,
-     * total produced (production_history sum â€” the reconcile source of
+     * total produced (production_history sum — the reconcile source of
      * truth), delivered, available balance, and the manual closed override
      * merged with the auto-close rule (produced >= target).
      */
@@ -3851,7 +3851,7 @@ class WarehouseModel extends BaseModel {
 
         // LMR records ARE the lot source: every Released LMR with a lot
         // number shows up in the Lots tab immediately (produced 0, ready
-        // to use) â€” production entries only enrich the row afterwards.
+        // to use) — production entries only enrich the row afterwards.
         $targStmt = $conn->prepare("
             SELECT ih.item_id,
                    MAX(ih.item_code) AS item_code,
@@ -3891,7 +3891,7 @@ class WarehouseModel extends BaseModel {
             }
         }
 
-        // Produced per (item, lot) â€” production_history is the reconcile
+        // Produced per (item, lot) — production_history is the reconcile
         // source of truth; 0 when no production entry exists yet.
         $produced = [];
         $pStmt = $conn->prepare("
@@ -3914,7 +3914,7 @@ class WarehouseModel extends BaseModel {
         }
 
         // production_lots groups: pool qty, delivered/backload and manual
-        // close override â€” absent for not-yet-produced LMR lots.
+        // close override — absent for not-yet-produced LMR lots.
         $rows = $conn->prepare("
             SELECT pl.item_id, pl.lot_number, MIN(pl.lot_date) AS lot_date,
                    MAX(pl.lot_closed_manual) AS manual_flag, MAX(pl.last_update) AS last_update,
@@ -4275,7 +4275,8 @@ class WarehouseModel extends BaseModel {
                        b.batch_qty AS fill_volume, b.batch_uom AS uom,
                        b.batch_unit_divisor, b.is_legacy_formula,
                        b.fg_item_id,
-                       i.item_code AS fg_code, i.item_description AS fg_name
+                        i.item_code AS fg_code, i.item_description AS fg_name,
+                        i.item_type AS bom_item_type, i.item_uom AS bom_item_uom
                 FROM fg_boms b
                 JOIN items i ON b.fg_item_id = i.item_id AND i.`remove` = 0
                 WHERE b.bom_code = :bom_code
@@ -4623,10 +4624,10 @@ class WarehouseModel extends BaseModel {
      * Per-tab row counts for the Purchasing PO status tabs.
      */
     public function getPurchasingTabCounts(bool $excludeCreatePo = false) {
-        // Same visibility predicate as getPurchasingPoFiltered() â€” tab badges
+        // Same visibility predicate as getPurchasingPoFiltered() — tab badges
         // must match the rows the Purchasing PO tables actually render
         // (born MRP run-gate requisitions are hidden from both; Create-PO
-        // transactions are hidden when the caller asks â€” they belong to the
+        // transactions are hidden when the caller asks — they belong to the
         // Purchased Order page, while the Admin hub keeps seeing them).
         $sql = "SELECT status, COUNT(*) AS c FROM supplier_orders
                 WHERE `remove` = 0
@@ -4662,14 +4663,14 @@ class WarehouseModel extends BaseModel {
 
         // MRP / Purchasing PO separation: the Purchasing PO tables show only
         // procurement's PO work (requested â†’ processed â†’ receiving/history).
-        // Born MRP requisitions sitting at the RUN gates â€” pending_whse without
-        // a po_group_id (not yet processed), pending_sysadmin, pending_qc â€”
+        // Born MRP requisitions sitting at the RUN gates — pending_whse without
+        // a po_group_id (not yet processed), pending_sysadmin, pending_qc —
         // belong to the MRP Approval pages and are hidden here.
         $where[] = "(so.status NOT IN ('pending_sysadmin_approval', 'pending_qc_approval')
                      AND (so.status <> 'pending_whse_approval' OR so.po_group_id IS NOT NULL))";
 
         // Create-PO transactions (source_ref stamped by the Create PO modal)
-        // are listed on the Purchased Order page only â€” the warehouse MRP
+        // are listed on the Purchased Order page only — the warehouse MRP
         // Request queue excludes them; the Admin Approvals hub does not
         // (its callers leave $excludeCreatePo false).
         if ($excludeCreatePo) {
@@ -4731,7 +4732,7 @@ class WarehouseModel extends BaseModel {
 
     /**
      * PO transaction lines for the Purchased Order (procurement) page: only
-     * rows born from the Create PO modal â€” source_ref carries the PRF # or
+     * rows born from the Create PO modal — source_ref carries the PRF # or
      * the modal's MRP ref. MRP-Processed drafts (mrp_ref, no source_ref)
      * and legacy manual-cart rows are excluded: they are not Create-PO
      * transactions. Also fetches the source PRF's signed scan (null for
@@ -4789,7 +4790,7 @@ class WarehouseModel extends BaseModel {
     }
 
     /**
-     * All live supplier_order lines for a set of MRP runs â€” used by the
+     * All live supplier_order lines for a set of MRP runs — used by the
      * Purchasing PO list so a Source group's View/Process modals can show
      * every line of the run, even when a status tab filters some out.
      * Returns [mrp_run_id => [line, ...]] ordered by line id.
@@ -4961,7 +4962,7 @@ class WarehouseModel extends BaseModel {
 
     /**
      * Raw (unformatted) purchasing PO row for the Edit modal, with an
-     * editable flag â€” cancelled/rejected orders are frozen; fully received
+     * editable flag — cancelled/rejected orders are frozen; fully received
      * & approved lines too (only QC may correct them post-inspection).
      */
     public function getPurchasingPoForEdit($id) {
@@ -5018,7 +5019,7 @@ class WarehouseModel extends BaseModel {
             }
             $receivedQty = floatval($po['received_qty']);
             $dept = $_SESSION['department'] ?? '';
-            // Any receipted line is "received" â€” QC retains post-inspection
+            // Any receipted line is "received" — QC retains post-inspection
             // correction rights; everyone else is locked, with quantity
             // corrections done via the staged-receipt Edit instead.
             if ($receivedQty > 0.0001 && $dept !== 'qc') {
@@ -5095,8 +5096,9 @@ class WarehouseModel extends BaseModel {
      * split into ONE PO GROUP PER SUPPLIER: each supplier's lines share a
      * po_group_id (the id of that supplier's first line), so every supplier
      * gets its own PO number (PO-<gid>), its own print sheet and its own
-     * WHSE Admin / System Admin decision. All lines are born at
-     * pending_whse_approval — the first gate of the manual PO chain.
+     * System Admin decision. All lines are born at pending_admin_approval —
+     * processed PO drafts go straight to the System Admin gate; only born
+     * MRP run requisitions (po_group_id NULL) pass the WHSE Admin run gate.
      * $header: po_ref, order_date, expected_date, remarks, created_by (written to every line)
      * $lines:  [ [supplier_name, item_id, quantity, unit_cost], ... ]
      * Returns po_group_id = FIRST group (print redirect) + group_ids = all.
@@ -5116,7 +5118,7 @@ class WarehouseModel extends BaseModel {
                      remarks, po_ref, source_ref, created_by, status, po_id, received_qty, received_date, po_group_id)
                  VALUES
                     (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date,
-                     :remarks, :po_ref, :source_ref, :created_by, 'pending_whse_approval', NULL, 0, NULL, :po_group_id)"
+                     :remarks, :po_ref, :source_ref, :created_by, 'pending_admin_approval', NULL, 0, NULL, :po_group_id)"
             );
             $uomStmt = $conn->prepare("SELECT item_uom FROM items WHERE item_id = ?");
             $selfGroup = $conn->prepare(
@@ -5213,10 +5215,10 @@ class WarehouseModel extends BaseModel {
                 throw new \RuntimeException('Purchasing PO not found.');
             }
             if (!empty($row['mrp_run_id']) && empty($row['po_group_id'])) {
-                throw new \RuntimeException('This is a born MRP requisition â€” it uses the MRP run approval gate, not the PO draft gate.');
+                throw new \RuntimeException('This is a born MRP requisition — it uses the MRP run approval gate, not the PO draft gate.');
             }
             if ($row['status'] !== 'pending_whse_approval') {
-                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval â€” refresh and try again.');
+                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval — refresh and try again.');
             }
             $groupId = $row['po_group_id'] ?: $row['supplier_order_id'];
             $upd = $conn->prepare(
@@ -5226,7 +5228,7 @@ class WarehouseModel extends BaseModel {
                  WHERE po_group_id = :gid AND status = 'pending_whse_approval' AND `remove` = 0"
             );
             $upd->execute([
-                'note' => '[Approval] WHSE Admin approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i') . ' â€” awaiting System Admin.',
+                'note' => '[Approval] WHSE Admin approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i') . ' — awaiting System Admin.',
                 'gid' => $groupId,
             ]);
             $moved = $upd->rowCount();
@@ -5259,10 +5261,10 @@ class WarehouseModel extends BaseModel {
                 throw new \RuntimeException('Purchasing PO not found.');
             }
             if (!empty($row['mrp_run_id']) && empty($row['po_group_id'])) {
-                throw new \RuntimeException('This is a born MRP requisition â€” it uses the MRP run approval gate, not the PO draft gate.');
+                throw new \RuntimeException('This is a born MRP requisition — it uses the MRP run approval gate, not the PO draft gate.');
             }
             if ($row['status'] !== 'pending_whse_approval') {
-                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval â€” refresh and try again.');
+                throw new \RuntimeException('This PO is no longer awaiting WHSE Admin approval — refresh and try again.');
             }
             $groupId = $row['po_group_id'] ?: $row['supplier_order_id'];
             $upd = $conn->prepare(
@@ -5340,8 +5342,9 @@ class WarehouseModel extends BaseModel {
         // po_ref is the explicit vendor PO reference entered by procurement;
         // COALESCE keeps an existing value when the field is submitted blank.
         // remarks keeps its COALESCE so blank submissions preserve receipt logs.
-        // PO drafts enter the WHSE Admin gate first (self-grouped via
-        // po_group_id â€” the discriminator vs. born MRP requisition rows).
+        // Processed PO drafts go straight to the System Admin gate
+        // (self-grouped via po_group_id — the discriminator vs. born MRP
+        // requisition rows, which keep the WHSE Admin run gate).
         $sql = "UPDATE supplier_orders
                 SET supplier_name = :supplier_name,
                     quantity = :quantity,
@@ -5352,7 +5355,7 @@ class WarehouseModel extends BaseModel {
                     po_ref = COALESCE(:po_ref, po_ref),
                     po_id = :po_id,
                     po_group_id = COALESCE(po_group_id, :group_id),
-                    status = 'pending_whse_approval'
+                    status = 'pending_admin_approval'
                 WHERE supplier_order_id = :id AND status IN ('requested', 'pending_whse_approval', 'pending_admin_approval')";
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute([
@@ -5495,7 +5498,7 @@ class WarehouseModel extends BaseModel {
                 $moved++;
             }
             if (!$moved) {
-                throw new \RuntimeException('No lines from this MRP source are still awaiting processing â€” refresh and try again.');
+                throw new \RuntimeException('No lines from this MRP source are still awaiting processing — refresh and try again.');
             }
 
             // Over-ordering is fine, under-ordering is not: a line's rows
@@ -5735,7 +5738,7 @@ class WarehouseModel extends BaseModel {
      *   step 1 (warehouse admin):  pending_whse_approval      â†’ pending_sysadmin_approval
      *   step 2 (system admin):     pending_sysadmin_approval  â†’ requested (released)
      * Throws when the row is gone, not at the expected status, or not an
-     * MRP-generated requisition (mrp_run_id must be set â€” the gate only
+     * MRP-generated requisition (mrp_run_id must be set — the gate only
      * governs drafts born from an MRP run).
      */
     public function approveMrpRequisition($id, $currentStatus, $nextStatus, $stageLabel, $approverLabel) {
@@ -5753,7 +5756,7 @@ class WarehouseModel extends BaseModel {
             }
             if ($row['status'] !== $currentStatus) {
                 throw new \RuntimeException(
-                    'Requisition is no longer at the "' . $stageLabel . '" stage â€” refresh and try again.'
+                    'Requisition is no longer at the "' . $stageLabel . '" stage — refresh and try again.'
                 );
             }
             if (empty($row['mrp_run_id'])) {
@@ -5763,7 +5766,7 @@ class WarehouseModel extends BaseModel {
             // Purchasing PO gates, never the MRP run gates.
             if (!empty($row['po_group_id'])) {
                 throw new \RuntimeException(
-                    'This line is a processed Purchasing PO draft â€” it passes the PO approval gates, not the MRP run gate.'
+                    'This line is a processed Purchasing PO draft — it passes the PO approval gates, not the MRP run gate.'
                 );
             }
 
@@ -5789,7 +5792,7 @@ class WarehouseModel extends BaseModel {
     /**
      * Rejection at either gate: the draft is cancelled (terminal) with the
      * reason appended to the remarks trail. Committed MRP stock (qty_allocated)
-     * is NOT released here â€” releasing stays with MRP History delete,
+     * is NOT released here — releasing stays with MRP History delete,
      * consistent with cancelPurchasingPo()'s existing behavior.
      */
     public function rejectMrpRequisition($id, $currentStatus, $stageLabel, $reason, $approverLabel) {
@@ -5807,14 +5810,14 @@ class WarehouseModel extends BaseModel {
             }
             if ($row['status'] !== $currentStatus) {
                 throw new \RuntimeException(
-                    'Requisition is no longer at the "' . $stageLabel . '" stage â€” refresh and try again.'
+                    'Requisition is no longer at the "' . $stageLabel . '" stage — refresh and try again.'
                 );
             }
             // MRP / Purchasing PO separation: processed PO drafts pass the
             // Purchasing PO gates, never the MRP run gates.
             if (!empty($row['po_group_id'])) {
                 throw new \RuntimeException(
-                    'This line is a processed Purchasing PO draft â€” it passes the PO approval gates, not the MRP run gate.'
+                    'This line is a processed Purchasing PO draft — it passes the PO approval gates, not the MRP run gate.'
                 );
             }
 
@@ -5826,7 +5829,7 @@ class WarehouseModel extends BaseModel {
             );
             $upd->execute([
                 'note' => ' [Approval] ' . $stageLabel . ' rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
-                        . ' â€” Reason: ' . ($reason !== '' ? $reason : 'not provided'),
+                        . ' — Reason: ' . ($reason !== '' ? $reason : 'not provided'),
                 'id' => $id,
             ]);
             $conn->commit();
@@ -5840,7 +5843,7 @@ class WarehouseModel extends BaseModel {
     /** Requisitions at an MRP approval stage ('whse' or 'sysadmin').
      *  The warehouse viewport lists only its own stage; the admin viewport
      *  lists BOTH draft stages with a computed stage badge, so nothing saved
-     *  for approval ever becomes invisible to the System Admin â€” rows at the
+     *  for approval ever becomes invisible to the System Admin — rows at the
      *  earlier stage render read-only ("Awaiting Warehouse Admin"). */
     public function getMrpApprovalRows($stage) {
         if ($stage === 'sysadmin') {
@@ -5995,7 +5998,7 @@ class WarehouseModel extends BaseModel {
         }
 
         // Zero-lacking runs: gate progress lives on mrp_runs.approval_status
-        // (they have no requisitions) â€” surface them at the same stage.
+        // (they have no requisitions) — surface them at the same stage.
         $zeroSql = "SELECT mr.run_id, mr.mrp_ref, mr.fg_code, mr.target_qty, mr.bom_id,
                            COALESCE(b.bom_code, mr.fg_code) AS bom_code,
                            c.customer_name, mr.date_created AS run_date,
@@ -6045,14 +6048,14 @@ class WarehouseModel extends BaseModel {
      *   step 2 (system admin):     pending_sysadmin_approval  â†’ requested (requisitions
      *                                 released to Procurement + stock reserved) or
      *                                 approved (zero-lacking runs, stock reserved)
-     * QC Admin no longer gates the run â€” raw material inspection happens at
+     * QC Admin no longer gates the run — raw material inspection happens at
      * Receiving (goods received â†’ QC â†’ stock added). The legacy
      * pending_qc_approval current-status is still accepted so the data
      * migration can release runs stranded at the old QC gate.
      * Requisition-bearing runs flip their open supplier_orders rows (row-locked
      * on the run header so a concurrent decision on another stage cannot
      * interleave). Zero-lacking runs (approval_status set on the header) flip
-     * the run-level column instead â€” no requisitions exist for them.
+     * the run-level column instead — no requisitions exist for them.
      * Returns moved count + run metadata.
      */
     public function decideMrpRun($runId, $currentStatus, $newStatus, $approverLabel, $reason = '') {
@@ -6069,7 +6072,7 @@ class WarehouseModel extends BaseModel {
             // Zero-lacking run: gates live on the run header, not supplier_orders.
             if (!empty($run['approval_status'])) {
                 if ($run['approval_status'] !== $currentStatus) {
-                    throw new \RuntimeException('This run is no longer at the awaited approval stage â€” refresh and try again.');
+                    throw new \RuntimeException('This run is no longer at the awaited approval stage — refresh and try again.');
                 }
                 $conn->prepare(
                     "UPDATE mrp_runs SET approval_status = :new_status WHERE run_id = :run_id"
@@ -6099,7 +6102,7 @@ class WarehouseModel extends BaseModel {
             );
             $prefix = $newStatus === 'cancelled'
                 ? ' [Approval] Run requisitions rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
-                  . ' â€” Reason: ' . ($reason !== '' ? $reason : 'not provided')
+                  . ' — Reason: ' . ($reason !== '' ? $reason : 'not provided')
                 : ' [Approval] Run requisitions approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i');
             $upd->execute([
                 'new_status' => $newStatus,
@@ -6109,11 +6112,11 @@ class WarehouseModel extends BaseModel {
             ]);
             $moved = $upd->rowCount();
             if ($moved <= 0) {
-                throw new \RuntimeException('No requisitions for this run remain at the awaited stage â€” refresh and try again.');
+                throw new \RuntimeException('No requisitions for this run remain at the awaited stage — refresh and try again.');
             }
 
             // Release gate: the run passes both approvals and is released to
-            // Procurement â€” NOW the frozen requirement turns into an official
+            // Procurement — NOW the frozen requirement turns into an official
             // reservation: qty_allocated is booked and qty_committed recorded.
             // (Legacy pending_qc_approval accepted for the data migration.)
             if ($newStatus === 'requested'
@@ -6205,7 +6208,7 @@ class WarehouseModel extends BaseModel {
                 $row['tracking_label'] = 'For Approval (QC Admin)';
                 $row['tracking_badge'] = 'bg-primary';
             } else {
-                $row['tracking_label'] = 'Approved â€” In Procurement';
+                $row['tracking_label'] = 'Approved — In Procurement';
                 $row['tracking_badge'] = 'bg-success';
             }
         }
@@ -6230,7 +6233,7 @@ class WarehouseModel extends BaseModel {
             $labels = [
                 'pending_sysadmin_approval' => ['For Approval (System Admin)', 'bg-info text-dark'],
                 'pending_qc_approval'       => ['For Approval (QC Admin)', 'bg-primary'],
-                'approved'                  => ['Approved â€” No Purchase Requests', 'bg-success'],
+                'approved'                  => ['Approved — No Purchase Requests', 'bg-success'],
                 'cancelled'                 => ['Rejected / Cancelled', 'bg-dark'],
             ];
             [$row['tracking_label'], $row['tracking_badge']] = $labels[$row['approval_status']] ?? ['Unknown', 'bg-secondary'];
@@ -6272,15 +6275,15 @@ class WarehouseModel extends BaseModel {
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
             if ($row['decision'] === 'REJECT') {
-                $row['tracking_label'] = 'Rejected â€” Cancelled';
+                $row['tracking_label'] = 'Rejected — Cancelled';
                 $row['tracking_badge'] = 'bg-danger';
             } elseif ((int) $row['st_released'] > 0) {
-                $row['tracking_label'] = 'Approved â€” In Procurement';
+                $row['tracking_label'] = 'Approved — In Procurement';
                 $row['tracking_badge'] = 'bg-success';
             } else {
                 // SysAdmin signed it: zero-lacking runs complete at this gate
                 // (no purchase requests; QC inspection happens at Receiving only).
-                $row['tracking_label'] = 'Approved â€” No Purchase Requests';
+                $row['tracking_label'] = 'Approved — No Purchase Requests';
                 $row['tracking_badge'] = 'bg-success';
             }
         }
@@ -6290,7 +6293,7 @@ class WarehouseModel extends BaseModel {
 
     /**
      * Runs the QC Admin actually decided (APPROVE/REJECT with department='qc'
-     * on target_type = 'mrp_run') â€” the "Runs I Checked" table on the QC
+     * on target_type = 'mrp_run') — the "Runs I Checked" table on the QC
      * MRP Check page.
      */
     public function getMrpQcDecisionRuns($limit = 20) {
@@ -6317,13 +6320,13 @@ class WarehouseModel extends BaseModel {
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
         foreach ($rows as &$row) {
             if ($row['decision'] === 'REJECT') {
-                $row['tracking_label'] = 'Rejected â€” Cancelled';
+                $row['tracking_label'] = 'Rejected — Cancelled';
                 $row['tracking_badge'] = 'bg-danger';
             } elseif ((int) $row['item_count'] > 0) {
-                $row['tracking_label'] = 'Approved â€” In Procurement';
+                $row['tracking_label'] = 'Approved — In Procurement';
                 $row['tracking_badge'] = 'bg-success';
             } else {
-                $row['tracking_label'] = 'Approved â€” No Purchase Requests';
+                $row['tracking_label'] = 'Approved — No Purchase Requests';
                 $row['tracking_badge'] = 'bg-success';
             }
         }
@@ -6504,7 +6507,7 @@ class WarehouseModel extends BaseModel {
                  SET overage_request_status = 'rejected',
                      remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
                                       ' [Overage] Rejected (', overage_request_qty, ' beyond ordered) by ', :approver, ' on ', NOW(),
-                                      ' â€” Reason: ', :reason),
+                                      ' — Reason: ', :reason),
                      last_update = NOW()
                  WHERE supplier_order_id = :id"
             )->execute(['id' => $id, 'approver' => $approverLabel, 'reason' => $reason !== '' ? $reason : 'not provided']);
@@ -6518,8 +6521,8 @@ class WarehouseModel extends BaseModel {
 
     // â”€â”€â”€ Purchasing PO Admin Approval Gate (Processed drafts) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // When Procurement processes requested items into POs the resulting row is
-    // a draft (pending_admin_approval). System Admin approval â€” and only that
-    // (no Warehouse Admin step here) â€” flips it to the Active 'pending' status
+    // a draft (pending_admin_approval). System Admin approval — and only that
+    // (no Warehouse Admin step here) — flips it to the Active 'pending' status
     // that Receiving works from.
 
     /** System Admin approval of a processed PO draft. Optional $remark is
@@ -6576,7 +6579,7 @@ class WarehouseModel extends BaseModel {
                  SET status = 'cancelled', last_update = NOW(),
                      remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
                                       ' [Approval] PO draft rejected by ', :approver, ' on ', NOW(),
-                                      ' â€” Reason: ', :reason),
+                                      ' — Reason: ', :reason),
                      last_update = NOW()
                  WHERE supplier_order_id = :id"
             )->execute(['id' => $id, 'approver' => $approverLabel, 'reason' => $reason !== '' ? $reason : 'not provided']);
@@ -6674,8 +6677,8 @@ class WarehouseModel extends BaseModel {
                   . ($mrpRefs ? ' | MRP refs: ' . implode(', ', $mrpRefs) : '');
 
             // Survivor: the summed PO draft (order_date kept when not posted).
-            // Enters the WHSE Admin gate first; po_group_id = self marks it as
-            // a processed PO draft (not a born run requisition).
+            // Goes straight to the System Admin gate; po_group_id = self marks
+            // it as a processed PO draft (not a born run requisition).
             $conn->prepare(
                 "UPDATE supplier_orders
                  SET supplier_name = :supplier_name,
@@ -6683,7 +6686,7 @@ class WarehouseModel extends BaseModel {
                      unit_cost = :unit_cost,
                      order_date = COALESCE(:order_date, order_date),
                      expected_date = :expected_date,
-                     status = 'pending_whse_approval',
+                     status = 'pending_admin_approval',
                      po_group_id = COALESCE(po_group_id, :group_id),
                      mrp_ref = COALESCE(:mrp_ref, mrp_ref),
                      remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note),
@@ -6877,7 +6880,7 @@ class WarehouseModel extends BaseModel {
         } else {
             $statuses = $this->receivingStatusTabSet($filters['tab'] ?? '');
         }
-        // For QC Inspection tab the status set alone is too narrow â€” fully-staged
+        // For QC Inspection tab the status set alone is too narrow — fully-staged
         // lines AND any line with an uninspected batch qualify (see below), so the
         // plain status IN() is replaced by the compound predicate.
         $isInspectionTab = ($filters['tab'] ?? '') === 'inspection' && empty($filters['status']);
@@ -6890,7 +6893,7 @@ class WarehouseModel extends BaseModel {
             $where[] = 'so.status IN (' . implode(', ', $placeholders) . ')';
         }
         // Strict In-Transit rule: a line is receivable only while a balance
-        // remains â€” fully-staged ('For Inspection') or fully-received lines
+        // remains — fully-staged ('For Inspection') or fully-received lines
         // never linger in In-Transit even if status data drifts.
         if (($filters['tab'] ?? '') === 'pending' && empty($filters['status'])) {
             $where[] = '(so.quantity - COALESCE(so.received_qty, 0)) > 0.0001';
@@ -6980,7 +6983,7 @@ class WarehouseModel extends BaseModel {
             $receivingCap = $orderedQty + $approvedOver;
             if ($newReceivedQty > $receivingCap + 0.0001) {
                 throw new \RuntimeException(
-                    'Cannot receive ' . formatQty($receivedQty) . ' â€” only ' .
+                    'Cannot receive ' . formatQty($receivedQty) . ' — only ' .
                     formatQty(max($remaining + $approvedOver, 0)) . ' remaining (ordered ' .
                     formatQty($orderedQty) . ($approvedOver > 0 ? ' + approved overage ' . formatQty($approvedOver) : '') .
                     '). Receipts beyond the ordered quantity require System Admin overage approval.'
@@ -7324,7 +7327,7 @@ class WarehouseModel extends BaseModel {
 
             // Zero-lacking runs have no requisitions, so their gate progress
             // lives on the run header (approval_status) instead of
-            // supplier_orders â€” they still pass all three approval gates.
+            // supplier_orders — they still pass all three approval gates.
             $runApprovalStatus = empty($lacking) ? 'pending_whse_approval' : null;
 
             $conn->prepare(
@@ -7351,7 +7354,7 @@ class WarehouseModel extends BaseModel {
                      :pending, :excess, :remarks, 0)"
             );
 
-            // FROZEN: a run still in For Approval is only a drafted calculation â€”
+            // FROZEN: a run still in For Approval is only a drafted calculation —
             // qty_committed = 0 and inventory_balances.qty_allocated is untouched, so
             // ALLOCATED totals and Pending PO / RR never see unapproved runs. Stock is
             // committed (qty_committed = total_reqt) by decideMrpRun() when the System
@@ -7392,7 +7395,7 @@ class WarehouseModel extends BaseModel {
             }
 
             // Purchase requests for lacking items: every MRP run INSERTs its
-            // own distinct draft row (pending_whse_approval) â€” quantities push
+            // own distinct draft row (pending_whse_approval) — quantities push
             // to Procurement only after BOTH approval gates (warehouse admin,
             // then system admin) flip the status to 'requested'. Earlier
             // requisitions (and procurement's own) are never UPDATEd or
@@ -7525,7 +7528,7 @@ class WarehouseModel extends BaseModel {
             $requisitions[(int) $order['item_id']] = $order;
         }
 
-        // Items whose stock already passed Receiving Inspection â€” their RM was
+        // Items whose stock already passed Receiving Inspection — their RM was
         // quality-approved there, so the MRP Check needs no new report for them.
         $approvedFromReceiving = [];
         $componentIds = array_map('intval', array_column($items, 'component_item_id'));
@@ -7566,7 +7569,7 @@ class WarehouseModel extends BaseModel {
 
     /**
      * Auto-complete the QC gate once every component of the run carries a
-     * final disposition (APPROVED / WAIVED / REJECTED â€” HOLD and uninspected
+     * final disposition (APPROVED / WAIVED / REJECTED — HOLD and uninspected
      * keep the run open):
      *   - Approved/Waived requisitions  â†’ released ('requested')
      *   - Rejected requisitions         â†’ cancelled with a [QC] note
@@ -7612,7 +7615,7 @@ class WarehouseModel extends BaseModel {
             $componentIds = array_keys($frozenExcess);
 
             // Components without a run report whose stock already passed
-            // Receiving Inspection â€” auto-approved, no report needed.
+            // Receiving Inspection — auto-approved, no report needed.
             $approvedFromReceiving = [];
             $unreported = [];
             foreach ($componentIds as $cid) {
@@ -7672,7 +7675,7 @@ class WarehouseModel extends BaseModel {
                     $upd->execute([
                         'run_id' => (int) $runId,
                         'item_id' => $cid,
-                        'note' => ' [QC] Released after Raw Material Analysis â€” Approved/Waived by ' . $approverLabel . ' on ' . date('Y-m-d H:i'),
+                        'note' => ' [QC] Released after Raw Material Analysis — Approved/Waived by ' . $approverLabel . ' on ' . date('Y-m-d H:i'),
                     ]);
                     $released += $upd->rowCount();
                 }
@@ -7826,7 +7829,7 @@ class WarehouseModel extends BaseModel {
     /**
      * Approval-state badge data for MRP history rows, derived from the run's
      * linked requisition statuses (drafts born pending_whse_approval). Worst?
-     * No â€” most relevant: the furthest stage any linked requisition has
+     * No — most relevant: the furthest stage any linked requisition has
      * reached decides the run badge, except pending stages which always dominate
      * so partially approved runs stay visible as awaiting approval.
      * Returns each run with ['approval_label', 'approval_badge', 'approval_statuses'].
@@ -7854,7 +7857,7 @@ class WarehouseModel extends BaseModel {
             'pending_whse_approval'     => ['label' => 'For Approval (WHSE Admin)',        'badge' => 'bg-warning text-dark'],
             'pending_sysadmin_approval' => ['label' => 'For Approval (System Admin)',      'badge' => 'bg-info text-dark'],
             'pending_qc_approval'       => ['label' => 'For Approval (QC Admin)',          'badge' => 'bg-primary'],
-            'approved'                  => ['label' => 'Approved â€” No Purchase Requests',  'badge' => 'bg-success'],
+            'approved'                  => ['label' => 'Approved — No Purchase Requests',  'badge' => 'bg-success'],
             'cancelled'                 => ['label' => 'Cancelled / Rejected',             'badge' => 'bg-dark'],
         ];
         foreach ($runs as $idx => $run) {
@@ -7900,7 +7903,7 @@ class WarehouseModel extends BaseModel {
         $runRow = $run->fetch();
         if (!$runRow) return false;
 
-        // FG-based runs (po_id NULL) still need a printable snapshot â€” build a
+        // FG-based runs (po_id NULL) still need a printable snapshot — build a
         // lightweight header from the run + customer + BOM instead of a PO.
         $poHeader = null;
         if (!empty($runRow['po_id'])) {

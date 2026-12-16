@@ -214,8 +214,8 @@
                         <?php elseif ($o['status'] === 'pending_whse_approval'): ?>
                             <?php if (!empty($o['mrp_run_id'])): ?>
                                 <?php // MRP-source PO drafts: the Source separator carries
-                                      // View/Print and Approve/Reject lives inside the
-                                      // source View modal — no per-row buttons. ?>
+                                      // View/Print — no per-row buttons. Processed drafts
+                                      // go straight to the System Admin gate. ?>
                                 <span class="text-muted small">Use Source group buttons</span>
                             <?php else: ?>
                                 <?php

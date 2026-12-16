@@ -115,6 +115,21 @@ CREATE TABLE IF NOT EXISTS `backloads` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `bom_lot_serials`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `bom_lot_serials` (
+  `bom_code` varchar(50) NOT NULL,
+  `mmdd` char(4) NOT NULL,
+  `last_serial` smallint(6) NOT NULL DEFAULT 0,
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`bom_code`,`mmdd`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Temporary table structure for view `customer_finished_goods`
 --
 
@@ -414,6 +429,34 @@ CREATE TABLE IF NOT EXISTS `items` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `lmr_bulk_lots`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `lmr_bulk_lots` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `lmr_id` int(11) NOT NULL,
+  `bom_code` varchar(50) DEFAULT NULL,
+  `item_id` int(11) DEFAULT NULL,
+  `lot_number` varchar(100) NOT NULL,
+  `qty_requested` decimal(15,4) NOT NULL DEFAULT 0.0000,
+  `qty_actual` decimal(15,4) DEFAULT NULL,
+  `uom` varchar(50) DEFAULT NULL,
+  `qc_status` enum('pending_qc','approved','rejected') NOT NULL DEFAULT 'pending_qc',
+  `qc_user_id` int(11) DEFAULT NULL,
+  `qc_remarks` text DEFAULT NULL,
+  `approved_at` datetime DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_bulk_lot_lmr` (`lmr_id`),
+  KEY `idx_bulk_lot_status` (`qc_status`),
+  CONSTRAINT `fk_bulk_lot_lmr` FOREIGN KEY (`lmr_id`) REFERENCES `lmr_orders` (`lmr_id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `lmr_lot_allocations`
 --
 
@@ -495,6 +538,7 @@ CREATE TABLE IF NOT EXISTS `lmr_orders` (
   `item_code` varchar(50) DEFAULT NULL,
   `item_description` varchar(255) DEFAULT NULL,
   `qty_ordered` decimal(15,2) DEFAULT NULL,
+  `bom_type` varchar(10) NOT NULL DEFAULT 'FG',
   `created_by` int(11) DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -1515,4 +1559,4 @@ SET character_set_client = @saved_cs_client;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
--- Dump completed on 2026-12-16 14:00:54
+-- Dump completed on 2026-12-16 14:26:27

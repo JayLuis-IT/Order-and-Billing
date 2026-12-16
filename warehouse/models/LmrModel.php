@@ -22,8 +22,15 @@ class LmrModel extends BaseModel {
 
         foreach ($orders as &$order) {
             $order['items'] = $this->getItemsByLmrId($order['lmr_id']);
-            $order['item_code'] = $order['items'][0]['item_code'] ?? '-';
-            $order['qty_ordered'] = $order['items'][0]['qty_ordered'] ?? 0;
+            // Header-only LMRs (no lmr_order_items rows) fall back to the
+            // header's own bom_code / item_code / qty_ordered.
+            if (empty($order['items'])) {
+                $order['item_code'] = ($order['item_code'] !== null && $order['item_code'] !== '') ? $order['item_code'] : '-';
+                $order['qty_ordered'] = $order['qty_ordered'] ?? 0;
+            } else {
+                $order['item_code'] = $order['items'][0]['item_code'] ?? '-';
+                $order['qty_ordered'] = $order['items'][0]['qty_ordered'] ?? 0;
+            }
         }
 
         return $orders;
@@ -74,7 +81,8 @@ class LmrModel extends BaseModel {
     }
 
     public function getActiveBoms() {
-        $sql = "SELECT b.bom_code, b.fg_item_id, b.customer_id, i.item_code, i.item_description
+        $sql = "SELECT b.bom_code, b.fg_item_id, b.customer_id, i.item_code, i.item_description,
+                       i.item_type AS bom_item_type, i.item_uom AS bom_item_uom
                 FROM fg_boms b
                 JOIN items i ON i.item_id = b.fg_item_id
                 WHERE b.status = 'active' AND i.`remove` = 0
@@ -82,6 +90,271 @@ class LmrModel extends BaseModel {
         $stmt = self::getConnection()->prepare($sql);
         $stmt->execute();
         return $stmt->fetchAll();
+    }
+
+    /**
+     * BOM workflow class: 'BULK' when the formulation parent item is an SFG
+     * (bulk) item, otherwise 'FG'.
+     */
+    public function getBomTypeByCode($bomCode) {
+        $sql = "SELECT i.item_type
+                FROM fg_boms b
+                JOIN items i ON i.item_id = b.fg_item_id
+                WHERE b.bom_code = :bom_code AND b.status = 'active'
+                ORDER BY b.id ASC LIMIT 1";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute(['bom_code' => $bomCode]);
+        $type = $stmt->fetchColumn();
+        return ($type === 'SFG') ? 'BULK' : 'FG';
+    }
+
+    /**
+     * Next auto-generated bulk lot number for a BOM:
+     * {BOM_CODE}-{MMDD}-{SERIAL} with SERIAL a 3-digit zero-padded sequence
+     * tracked per (BOM, MMDD), wrapping 999 -> 001.
+     */
+    public function nextBulkLotNumber($bomCode) {
+        $bomCode = trim((string) $bomCode);
+        if ($bomCode === '') {
+            return null;
+        }
+        $mmdd = date('md');
+        $pdo = self::getConnection();
+        $ownsTx = !$pdo->inTransaction();
+        if ($ownsTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $stmt = $pdo->prepare("SELECT last_serial FROM bom_lot_serials
+                WHERE bom_code = :bom_code AND mmdd = :mmdd FOR UPDATE");
+            $stmt->execute(['bom_code' => $bomCode, 'mmdd' => $mmdd]);
+            $last = $stmt->fetchColumn();
+            $next = ($last === false) ? 1 : ((intval($last) >= 999) ? 1 : intval($last) + 1);
+            $pdo->prepare("INSERT INTO bom_lot_serials (bom_code, mmdd, last_serial)
+                VALUES (:bom_code, :mmdd, :serial)
+                ON DUPLICATE KEY UPDATE last_serial = VALUES(last_serial), updated_at = NOW()")
+                ->execute(['bom_code' => $bomCode, 'mmdd' => $mmdd, 'serial' => $next]);
+            if ($ownsTx) {
+                $pdo->commit();
+            }
+            return $bomCode . '-' . $mmdd . '-' . str_pad((string) $next, 3, '0', STR_PAD_LEFT);
+        } catch (\Exception $e) {
+            if ($ownsTx) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Keep the QC bulk-lot tracking row in sync with a saved BULK LMR
+     * (created on save, refreshed on edit; removed when the LMR is FG).
+     */
+    public function syncBulkLotRecord($lmrId, array $header) {
+        $lmrId = intval($lmrId);
+        if ($lmrId <= 0) {
+            return;
+        }
+        $pdo = self::getConnection();
+        if (($header['bom_type'] ?? 'FG') !== 'BULK') {
+            // FG LMR — drop a pending bulk row if the formulation changed type
+            $pdo->prepare("DELETE FROM lmr_bulk_lots WHERE lmr_id = :lmr_id AND qc_status = 'pending_qc'")
+                ->execute(['lmr_id' => $lmrId]);
+            return;
+        }
+        $itemId = $this->getItemIdByBomCode($header['bom_code'] ?? '');
+        $existing = $pdo->prepare("SELECT id, qc_status, qty_requested, lot_number FROM lmr_bulk_lots WHERE lmr_id = :lmr_id");
+        $existing->execute(['lmr_id' => $lmrId]);
+        $row = $existing->fetch(\PDO::FETCH_ASSOC);
+        $requested = round(floatval($header['qty_ordered'] ?? 0), 4);
+        $lot = $header['lot_number'] ?? '';
+        if ($row) {
+            // Approved/rejected rows keep their recorded numbers; only
+            // pending rows follow the edited header.
+            if (($row['qc_status'] ?? '') === 'pending_qc') {
+                $pdo->prepare("UPDATE lmr_bulk_lots
+                    SET bom_code = :bom_code, item_id = :item_id, lot_number = :lot_number,
+                        qty_requested = :qty, uom = :uom, updated_at = NOW()
+                    WHERE id = :id")
+                    ->execute([
+                        'bom_code' => $header['bom_code'] ?? null,
+                        'item_id' => $itemId,
+                        'lot_number' => $lot,
+                        'qty' => $requested,
+                        'uom' => $header['bulk_uom'] ?? null,
+                        'id' => $row['id'],
+                    ]);
+            }
+            return;
+        }
+        $pdo->prepare("INSERT INTO lmr_bulk_lots
+            (lmr_id, bom_code, item_id, lot_number, qty_requested, uom, qc_status)
+            VALUES (:lmr_id, :bom_code, :item_id, :lot_number, :qty, :uom, 'pending_qc')")
+            ->execute([
+                'lmr_id' => $lmrId,
+                'bom_code' => $header['bom_code'] ?? null,
+                'item_id' => $itemId,
+                'lot_number' => $lot,
+                'qty' => $requested,
+                'uom' => $header['bulk_uom'] ?? null,
+            ]);
+    }
+
+    /**
+     * Released Bulk LMRs for the QC "LMR Bulk" tab.
+     * $status: 'pending' (default), 'approved', 'rejected', 'all'.
+     */
+    public function getBulkLotsForQc($status = 'pending') {
+        $sql = "SELECT bl.*, lo.lmr_number, lo.lmr_status, lo.customer_name, lo.order_date,
+                       lo.date_started, i.item_code, i.item_description, i.item_uom,
+                       u.full_name AS qc_user_name
+                FROM lmr_bulk_lots bl
+                JOIN lmr_orders lo ON lo.lmr_id = bl.lmr_id
+                LEFT JOIN items i ON i.item_id = bl.item_id
+                LEFT JOIN users u ON u.user_id = bl.qc_user_id
+                WHERE lo.lmr_status = 'Released'";
+        $params = [];
+        if ($status === 'pending') {
+            $sql .= " AND bl.qc_status = 'pending_qc'";
+        } elseif (in_array($status, ['approved', 'rejected'], true)) {
+            $sql .= " AND bl.qc_status = :st";
+            $params['st'] = $status;
+        }
+        $sql .= " ORDER BY (bl.qc_status = 'pending_qc') DESC, bl.id ASC";
+        $stmt = self::getConnection()->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * QC approves a released Bulk LMR lot: records the actual produced
+     * quantity and posts it to Bulk SOH — an inventory_stock PASSED lot row
+     * (reference_type BULK_LMR) plus the item-level inventory_balances
+     * increment the item master / component breakdown already read.
+     */
+    public function approveBulkLot($bulkLotId, $qtyActual, $remarks = null) {
+        $bulkLotId = intval($bulkLotId);
+        $qtyActual = floatval($qtyActual);
+        if ($bulkLotId <= 0 || $qtyActual <= 0) {
+            throw new \Exception('Actual output quantity is required and must be greater than zero.');
+        }
+        $pdo = self::getConnection();
+        $stmt = $pdo->prepare("SELECT * FROM lmr_bulk_lots WHERE id = :id");
+        $stmt->execute(['id' => $bulkLotId]);
+        $lot = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if (!$lot) {
+            throw new \Exception('Bulk lot record not found.');
+        }
+        if ($lot['qc_status'] !== 'pending_qc') {
+            throw new \Exception('This bulk lot has already been dispositioned.');
+        }
+        $itemId = intval($lot['item_id'] ?? 0);
+        if ($itemId <= 0) {
+            $itemId = intval($this->getItemIdByBomCode($lot['bom_code']));
+        }
+        if ($itemId <= 0) {
+            throw new \Exception('Bulk lot item could not be resolved.');
+        }
+
+        $userId = $_SESSION['user_id'] ?? null;
+        $pdo->beginTransaction();
+        try {
+            // Per-lot stock row (upsert — the lot may already carry stock)
+            $pdo->prepare("INSERT INTO inventory_stock
+                (item_id, site_code, lot_number, qty_on_hand, qty_blocked, qty_rejected, status, reference_type, reference_id)
+                VALUES (:item_id, :site_code, :lot_number, :qty, 0, 0, 'PASSED', 'BULK_LMR', :ref_id)
+                ON DUPLICATE KEY UPDATE
+                    qty_on_hand = qty_on_hand + VALUES(qty_on_hand),
+                    reference_type = VALUES(reference_type),
+                    reference_id = VALUES(reference_id)")
+                ->execute([
+                    'item_id' => $itemId,
+                    'site_code' => self::DEFAULT_SITE_CODE,
+                    'lot_number' => $lot['lot_number'],
+                    'qty' => round($qtyActual, 4),
+                    'ref_id' => $bulkLotId,
+                ]);
+
+            // Item-level SOH (item master list / component breakdown source)
+            $pdo->prepare("INSERT INTO inventory_balances (item_id, site_code, qty_on_hand, qty_allocated)
+                VALUES (:item_id, :site_code, :qty, 0)
+                ON DUPLICATE KEY UPDATE
+                    qty_on_hand = qty_on_hand + VALUES(qty_on_hand),
+                    updated_at = NOW()")
+                ->execute([
+                    'item_id' => $itemId,
+                    'site_code' => self::DEFAULT_SITE_CODE,
+                    'qty' => round($qtyActual, 4),
+                ]);
+
+            // Movement record for the stock logs
+            $pdo->prepare("INSERT INTO stock_movements
+                (movement_type, item_id, site_code, qty, reference_type, reference_no, remarks, created_by, date_created)
+                VALUES ('IN', :item_id, :site_code, :qty, 'BULK_QC', :ref_no, :remarks, :created_by, NOW())")
+                ->execute([
+                    'item_id' => $itemId,
+                    'site_code' => self::DEFAULT_SITE_CODE,
+                    'qty' => round($qtyActual, 4),
+                    'ref_no' => $lot['lot_number'],
+                    'remarks' => 'Bulk LMR QC approval — actual output (LMR ' . $lot['bom_code'] . ')',
+                    'created_by' => $userId,
+                ]);
+
+            $pdo->prepare("UPDATE lmr_bulk_lots
+                SET qc_status = 'approved', qty_actual = :qty, qc_user_id = :uid,
+                    qc_remarks = :remarks, approved_at = NOW(), updated_at = NOW()
+                WHERE id = :id")
+                ->execute([
+                    'qty' => round($qtyActual, 4),
+                    'uid' => $userId,
+                    'remarks' => $remarks,
+                    'id' => $bulkLotId,
+                ]);
+
+            $pdo->commit();
+        } catch (\Exception $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+        return ['item_id' => $itemId, 'lot_number' => $lot['lot_number'], 'qty' => $qtyActual, 'lmr_id' => $lot['lmr_id']];
+    }
+
+    /** QC rejects a bulk lot (no stock posted). */
+    public function rejectBulkLot($bulkLotId, $remarks = null) {
+        $bulkLotId = intval($bulkLotId);
+        if ($bulkLotId <= 0) {
+            throw new \Exception('Invalid bulk lot.');
+        }
+        $pdo = self::getConnection();
+        $stmt = $pdo->prepare("SELECT qc_status FROM lmr_bulk_lots WHERE id = :id");
+        $stmt->execute(['id' => $bulkLotId]);
+        $status = $stmt->fetchColumn();
+        if ($status === false) {
+            throw new \Exception('Bulk lot record not found.');
+        }
+        if ($status !== 'pending_qc') {
+            throw new \Exception('This bulk lot has already been dispositioned.');
+        }
+        $pdo->prepare("UPDATE lmr_bulk_lots
+            SET qc_status = 'rejected', qc_user_id = :uid, qc_remarks = :remarks, updated_at = NOW()
+            WHERE id = :id")
+            ->execute(['uid' => $_SESSION['user_id'] ?? null, 'remarks' => $remarks, 'id' => $bulkLotId]);
+    }
+
+    /** Re-open a rejected bulk lot for re-inspection. */
+    public function reopenBulkLot($bulkLotId) {
+        $pdo = self::getConnection();
+        $pdo->prepare("UPDATE lmr_bulk_lots
+            SET qc_status = 'pending_qc', qty_actual = NULL, qc_user_id = :uid,
+                qc_remarks = NULL, approved_at = NULL, updated_at = NOW()
+            WHERE id = :id AND qc_status = 'rejected'")
+            ->execute(['uid' => $_SESSION['user_id'] ?? null, 'id' => intval($bulkLotId)]);
+    }
+
+    public function getBulkLotById($bulkLotId) {
+        $stmt = self::getConnection()->prepare("SELECT * FROM lmr_bulk_lots WHERE id = :id");
+        $stmt->execute(['id' => intval($bulkLotId)]);
+        return $stmt->fetch(\PDO::FETCH_ASSOC);
     }
 
     public function getItemIdByBomCode($bomCode) {
@@ -258,6 +531,7 @@ class LmrModel extends BaseModel {
                 ) li ON li.lmr_id = l.lmr_id
                 WHERE l.lmr_status = 'Released'
                   AND TRIM(COALESCE(l.lot_number, '')) <> ''
+                  AND (l.bom_type IS NULL OR l.bom_type <> 'BULK')
                   AND (li.lmr_id IS NOT NULL OR EXISTS (SELECT 1 FROM lmr_order_items lx WHERE lx.lmr_id = l.lmr_id LIMIT 1) = 0)
                 GROUP BY l.lot_number
             ) lo
@@ -408,12 +682,12 @@ class LmrModel extends BaseModel {
                 lmr_number, lmr_type, lmr_site, order_date, due_date, planned_start_date, priority,
                 reference_no, lmr_status, customer_id, customer_code, customer_name,
                 batch_lot_no, lot_series, lot_number, date_started, date_finished, expiry_date,
-                po_number, bom_code, item_code, item_description, qty_ordered, created_by
+                po_number, bom_code, item_code, item_description, qty_ordered, bom_type, created_by
             ) VALUES (
                 :lmr_number, :lmr_type, :lmr_site, :order_date, :due_date, :planned_start_date, :priority,
                 :reference_no, :lmr_status, :customer_id, :customer_code, :customer_name,
                 :batch_lot_no, :lot_series, :lot_number, :date_started, :date_finished, :expiry_date,
-                :po_number, :bom_code, :item_code, :item_description, :qty_ordered, :created_by
+                :po_number, :bom_code, :item_code, :item_description, :qty_ordered, :bom_type, :created_by
             )");
 
             $stmt->execute([
@@ -440,6 +714,7 @@ class LmrModel extends BaseModel {
                 'item_code' => $data['item_code'] ?? null,
                 'item_description' => $data['item_description'] ?? null,
                 'qty_ordered' => isset($data['qty_ordered']) && $data['qty_ordered'] !== '' && $data['qty_ordered'] !== null ? (float) $data['qty_ordered'] : null,
+                'bom_type' => $data['bom_type'] ?? 'FG',
                 'created_by' => $_SESSION['user_id'] ?? null
             ]);
 
@@ -514,7 +789,8 @@ class LmrModel extends BaseModel {
                 batch_lot_no = :batch_lot_no, lot_series = :lot_series, lot_number = :lot_number,
                 date_started = :date_started, date_finished = :date_finished, expiry_date = :expiry_date,
                 po_number = :po_number, bom_code = :bom_code, item_code = :item_code,
-                item_description = :item_description, qty_ordered = :qty_ordered, updated_at = NOW()
+                item_description = :item_description, qty_ordered = :qty_ordered, bom_type = :bom_type,
+                updated_at = NOW()
                 WHERE lmr_id = :lmr_id");
 
             $stmt->execute([
@@ -542,6 +818,7 @@ class LmrModel extends BaseModel {
                 'item_code' => $data['item_code'] ?? null,
                 'item_description' => $data['item_description'] ?? null,
                 'qty_ordered' => isset($data['qty_ordered']) && $data['qty_ordered'] !== '' && $data['qty_ordered'] !== null ? (float) $data['qty_ordered'] : null,
+                'bom_type' => $data['bom_type'] ?? 'FG',
             ]);
 
             $delStmt = $pdo->prepare("DELETE FROM lmr_order_items WHERE lmr_id = :lmr_id");
@@ -1311,6 +1588,7 @@ class LmrModel extends BaseModel {
 
         return [
             'bom_code' => $bomFull['bom_code'],
+            'bom_type' => ($bomFull['bom_item_type'] ?? '') === 'SFG' ? 'BULK' : 'FG',
             'batch_qty' => $meta['batch_qty'],
             'batches_needed' => round($meta['batches_needed'], 4),
             'fill_volume' => $meta['fill_volume'],

@@ -142,6 +142,7 @@ foreach ($poDrafts as $o) {
                     <td><?= htmlspecialchars(implode(', ', $g['creators'])) ?></td>
                     <td>
                         <?php if (!empty($isApprover)): ?>
+                        <?php $groupIds = implode(',', array_map(function ($i) { return (int) $i['supplier_order_id']; }, $g['items'])); ?>
                         <div class="d-flex flex-nowrap gap-1">
                             <button type="button" class="btn btn-sm btn-outline-info text-nowrap view-po-group-btn"
                                     data-type="po"
@@ -149,6 +150,16 @@ foreach ($poDrafts as $o) {
                                     data-items='<?= htmlspecialchars(json_encode(array_map(function ($i) { return ['id' => $i['supplier_order_id'], 'po' => $i['po_ref_display'], 'mrp' => $i['mrp_ref'] ?? '', 'supplier' => $i['supplier_name'], 'item' => $i['item_code'], 'desc' => $i['item_description'], 'qty' => $i['quantity'], 'uom' => $i['item_uom'] ?? '', 'date' => $i['order_date'] ? date('m/d/Y', strtotime($i['order_date'])) : '-', 'by' => $i['created_by_name'] ?? '']; }, $g['items'])), ENT_QUOTES, "UTF-8", true) ?>'
                                     title="Review every PO line in this group, then approve or reject">
                                 <i class="bi bi-eye"></i> View
+                            </button>
+                            <button type="button" class="btn btn-sm btn-success text-nowrap"
+                                    title="Approve ALL lines of this group and activate them for Receiving"
+                                    onclick="submitPoGroupDecision('<?= htmlspecialchars($groupIds, ENT_QUOTES) ?>', '<?= htmlspecialchars($g['ref'], ENT_QUOTES) ?>', true)">
+                                <i class="bi bi-check-lg"></i> Approve
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-danger text-nowrap"
+                                    title="Reject ALL lines of this group (reason required)"
+                                    onclick="submitPoGroupDecision('<?= htmlspecialchars($groupIds, ENT_QUOTES) ?>', '<?= htmlspecialchars($g['ref'], ENT_QUOTES) ?>', false)">
+                                <i class="bi bi-x-lg"></i> Reject
                             </button>
                         </div>
                         <?php else: ?>

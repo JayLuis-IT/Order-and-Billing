@@ -94,7 +94,7 @@ class RoleHelper
 
     private const QC_ROLE_ACTIONS = [
         'qc_admin'     => '*',
-        'qc_inspector' => ['index', 'deliveryInspection', 'updateRemark'],
+        'qc_inspector' => ['index', 'deliveryInspection', 'updateRemark', 'lmrBulk', 'saveBulkLotQc', 'reopenBulkLot'],
     ];
 
     // ─── Role metadata ────────────────────────────────────────────────────────
@@ -230,7 +230,7 @@ class RoleHelper
              'activeActions' => ['purchaseOrders', 'createPO', 'editPO', 'viewPO']],
             ['label' => 'Deliveries', 'href' => '?controller=warehouse&action=deliveries', 'icon' => 'bi-truck',
              'activeActions' => ['deliveries', 'createDelivery', 'createMultipleDelivery', 'readyToDeliver', 'printDR', 'printDRPreview', 'backloadDelivery', 'viewBackloads', 'reportDelivery']],
-            ['label' => 'MRP Request', 'href' => '?controller=warehouse&action=purchasingPo', 'icon' => 'bi-cart3',
+            ['label' => 'Purchasing PO', 'href' => '?controller=warehouse&action=purchasingPo', 'icon' => 'bi-cart3',
              'activeActions' => ['purchasingPo', 'createPurchasingPo']],
             ['label' => 'Item Master List', 'href' => '?controller=warehouse&action=items', 'icon' => 'bi-box-seam',
              'activeActions' => ['items', 'itemImportForm', 'itemImportPreview', 'itemImportConfirm']],
@@ -269,7 +269,7 @@ class RoleHelper
         switch ($role) {
             case 'whse_admin':
                 return ['Dashboard', 'Purchase Request Form', 'Customer PO', 'Deliveries', 'Item Master List',
-                    'MRP Request', 'Purchased Order', 'MRP Approval', 'Receiving Purchasing PO',
+                    'Purchasing PO', 'Purchased Order', 'MRP Approval', 'Receiving Purchasing PO',
                     'Stock In/Out', 'LMR Entry', 'MRP Sheet', 'Activity Logs', 'Reports'];
             case 'whse_officer':
                 return ['Dashboard', 'Purchase Request Form', 'Deliveries', 'Receiving Purchasing PO',
@@ -277,7 +277,7 @@ class RoleHelper
             case 'whse_ppic':
                 return ['Dashboard', 'Purchase Request Form', 'Customer PO', 'LMR Entry', 'MRP Sheet', 'Activity Logs'];
             case 'whse_procurement':
-                return ['Dashboard', 'Purchase Request Form', 'MRP Request', 'Suppliers', 'Purchased Order', 'Item Master List'];
+                return ['Dashboard', 'Purchase Request Form', 'Purchasing PO', 'Suppliers', 'Purchased Order', 'Item Master List'];
             case 'whse_receiving':
                 return ['Dashboard', 'Purchase Request Form', 'Stock In/Out', 'Item Master List'];
             default:
@@ -293,11 +293,12 @@ class RoleHelper
         $all = [
             ['label' => 'Dashboard', 'href' => '?controller=qc', 'icon' => 'bi-speedometer2'],
             ['label' => 'Receiving Inspection', 'href' => '?controller=qc&action=receivingInspection', 'icon' => 'bi-box-seam'],
+            ['label' => 'LMR Bulk', 'href' => '?controller=qc&action=lmrBulk', 'icon' => 'bi-clipboard-data'],
             ['label' => 'For Delivery Inspection', 'href' => '?controller=qc&action=deliveryInspection', 'icon' => 'bi-truck'],
         ];
         $visible = $role === 'qc_inspector'
-            ? ['Dashboard', 'For Delivery Inspection']
-            : ['Dashboard', 'Receiving Inspection', 'For Delivery Inspection'];
+            ? ['Dashboard', 'LMR Bulk', 'For Delivery Inspection']
+            : ['Dashboard', 'Receiving Inspection', 'LMR Bulk', 'For Delivery Inspection'];
         return array_values(array_filter($all, function ($item) use ($visible) {
             return in_array($item['label'], $visible, true);
         }));

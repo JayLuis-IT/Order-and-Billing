@@ -831,7 +831,7 @@ class PrController {
         } else {
             // MRP run components (System-Admin-approved run) — components
             // already turned into PO lines (this modal via source_ref, or the
-            // MRP Request Process via the run's own line leaving 'requested')
+            // Purchasing PO Process via the run's own line leaving 'requested')
             // drop out of the list.
             $stmt = $conn->prepare(
                 "SELECT ri.component_item_id AS item_id, i.item_code, i.item_description,
