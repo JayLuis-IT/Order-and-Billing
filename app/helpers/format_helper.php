@@ -23,6 +23,24 @@ if (!function_exists('formatQty')) {
     }
 }
 
+if (!function_exists('formatNum')) {
+    /**
+     * General number formatting for any display (prices, quantities, sizes).
+     * Keeps up to $maxDecimals places but drops trailing zeros:
+     * 30.0000 -> 30, 30.1000 -> 30.1, 30.125 -> 30.125
+     */
+    function formatNum($val, $maxDecimals = 2)
+    {
+        $num = floatval($val);
+
+        if ($num == floor($num)) {
+            return number_format($num, 0);
+        }
+
+        return rtrim(rtrim(number_format($num, $maxDecimals, '.', ','), '0'), '.');
+    }
+}
+
 if (!function_exists('deptLabel')) {
     /** Human-readable department name for display (purchase requests, prints). */
     function deptLabel($dept)

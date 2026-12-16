@@ -401,12 +401,19 @@ class WarehouseController {
         $this->render('purchase_orders/create', $data);
     }
 
+    private function getPORedirectUrl() {
+        if (($_SESSION['department'] ?? '') === 'admin') {
+            return '?controller=admin&action=purchaseOrders';
+        }
+        return '?controller=warehouse&action=purchaseOrders';
+    }
+
     public function editPO() {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $po_id = $_POST['po_id'] ?? null;
             if (!$po_id) {
                 $_SESSION['error'] = 'Invalid PO';
-                header('Location: ?controller=warehouse&action=purchaseOrders');
+                header('Location: ' . $this->getPORedirectUrl());
                 exit;
             }
 
@@ -441,7 +448,7 @@ class WarehouseController {
                 $stmt->execute(['po_id' => $po_id]);
                 $currentItems = $stmt->fetchAll();
                 foreach ($currentItems as $ci) {
-                    $oldItems[$ci['poi_id']] = ['quantity' => $ci['quantity'], 'item_id' => $ci['item_id']];
+                    $oldItems[$ci['poi_id']] = ['poi_id' => $ci['poi_id'], 'quantity' => $ci['quantity'], 'item_id' => $ci['item_id']];
                 }
 
                 $itemChanges = [];
@@ -488,8 +495,6 @@ class WarehouseController {
                     }
                 }
             }
-
-            $this->warehouseModel->updatePOTotalQuantity($po_id);
 
             // Track items added and removed
             $newPoiIds = [];
@@ -548,6 +553,7 @@ class WarehouseController {
             }
 
             // Recalculate PO-level quantities after deletes
+            $this->warehouseModel->updatePOTotalQuantity($po_id);
             $conn->prepare("UPDATE purchase_orders SET produced_quantity = (
                 SELECT COALESCE(SUM(produced_quantity), 0) FROM purchase_order_items WHERE po_id = :po_id
             ) WHERE po_id = :po_id2")
@@ -589,17 +595,17 @@ class WarehouseController {
                 }, array_values($items));
             }
             $poLabel = $po['customer_po_number'] ?? $po['po_number'] ?? 'PO #' . $po_id;
-            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'warehouse', 'Updated purchase order ' . $poLabel . ' with the latest header and item changes', $oldValues, $newValues, 'purchase_order', $po_id);
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', $_SESSION['department'] ?? 'warehouse', 'Updated purchase order ' . $poLabel . ' with the latest header and item changes', $oldValues, $newValues, 'purchase_order', $po_id);
 
             $conn->commit();
             $_SESSION['success'] = 'Purchase Order updated successfully';
-            header('Location: ?controller=warehouse&action=purchaseOrders');
+            header('Location: ' . $this->getPORedirectUrl());
             exit;
 
             } catch (\Exception $e) {
                 $conn->rollBack();
                 $_SESSION['error'] = 'Failed to update PO: ' . $e->getMessage();
-                header('Location: ?controller=warehouse&action=purchaseOrders');
+                header('Location: ' . $this->getPORedirectUrl());
                 exit;
             }
         }
@@ -1059,6 +1065,14 @@ class WarehouseController {
                 header('Location: ?controller=warehouse&action=deliveries');
                 exit;
             }
+            if ($po_id) {
+                $poCheck = $this->warehouseModel->getPurchaseOrderById($po_id);
+                if ($poCheck && intval($poCheck['manually_closed']) === 1) {
+                    $_SESSION['error'] = 'This PO has been manually closed and can no longer receive deliveries.';
+                    header('Location: ?controller=warehouse&action=deliveries');
+                    exit;
+                }
+            }
             $pairs = explode(',', $lotIdsRaw);
             $lotItems = [];
             $totalQty = 0;
@@ -1079,18 +1093,25 @@ class WarehouseController {
                 $poiId = $lot['poi_id'] ?? null;
                 if ($po_id && !empty($lot['item_id'])) {
                     $conn = \App\Core\BaseModel::getConnection();
-                    $poiSt = $conn->prepare("SELECT poi_id FROM purchase_order_items WHERE po_id = ? AND item_id = ? LIMIT 1");
+                    $poiSt = $conn->prepare("SELECT poi_id, manually_closed FROM purchase_order_items WHERE po_id = ? AND item_id = ? LIMIT 1");
                     $poiSt->execute([$po_id, $lot['item_id']]);
-                    $resolvedPoiId = $poiSt->fetchColumn();
+                    $resolvedPoi = $poiSt->fetch();
+                    $resolvedPoiId = $resolvedPoi ? $resolvedPoi['poi_id'] : false;
                     if (!$resolvedPoiId) {
                         $codeSt = $conn->prepare("SELECT item_code FROM items WHERE item_id = ?");
                         $codeSt->execute([$lot['item_id']]);
                         $itemCode = $codeSt->fetchColumn();
                         if ($itemCode) {
-                            $poiSt2 = $conn->prepare("SELECT poi.poi_id FROM purchase_order_items poi JOIN items i ON poi.item_id = i.item_id WHERE poi.po_id = ? AND i.item_code = ? LIMIT 1");
+                            $poiSt2 = $conn->prepare("SELECT poi.poi_id, poi.manually_closed FROM purchase_order_items poi JOIN items i ON poi.item_id = i.item_id WHERE poi.po_id = ? AND i.item_code = ? LIMIT 1");
                             $poiSt2->execute([$po_id, $itemCode]);
-                            $resolvedPoiId = $poiSt2->fetchColumn();
+                            $resolvedPoi = $poiSt2->fetch();
+                            $resolvedPoiId = $resolvedPoi ? $resolvedPoi['poi_id'] : false;
                         }
+                    }
+                    if ($resolvedPoi && intval($resolvedPoi['manually_closed']) === 1) {
+                        $_SESSION['error'] = 'This item has been manually closed for PO #' . $po_id . ' and can no longer be delivered.';
+                        header('Location: ?controller=warehouse&action=deliveries');
+                        exit;
                     }
                     if ($resolvedPoiId) {
                         $poiId = intval($resolvedPoiId);
@@ -1183,7 +1204,7 @@ class WarehouseController {
                     $poiData = $poiStmt->fetch();
                     if ($poiData) {
                         $remaining = intval($poiData['quantity']) - intval($poiData['delivered_quantity']);
-                        if ($requestedQty > $remaining) {
+                        if ($requestedQty > $remaining && !$isOverShipment) {
                             $_SESSION['error'] = "Delivery blocked: Requested quantity ({$requestedQty}) exceeds open PO balance ({$remaining}) for PO item #{$poiId}.";
                             header('Location: ?controller=warehouse&action=deliveries');
                             exit;
@@ -1252,12 +1273,12 @@ class WarehouseController {
                 $poDel = $this->warehouseModel->getPurchaseOrderById($po_id);
                 $deliveryLabel = $poDel['customer_po_number'] ?? $poDel['po_number'] ?? 'PO #' . $po_id;
             }
-            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', 'Created delivery records for ' . $deliveryLabel . ($dr_number ? ' with DR ' . $dr_number : ''), null, ['lot_ids' => $_POST['lot_ids'] ?? []], 'delivery', null);
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', 'Created delivery records for ' . $deliveryLabel . ($dr_number ? ' with DR ' . $dr_number : '') . ($isOverShipment ? ' (over shipment)' : ''), null, ['lot_ids' => $_POST['lot_ids'] ?? []], 'delivery', null);
 
             NotificationHelper::deliveryCreated($deliveryLabel, $dr_number, $totalQty, $_SESSION['user_id']);
             NotificationHelper::siNumberNeeded($deliveryId, $deliveryLabel, $_SESSION['user_id']);
 
-            $_SESSION['success'] = "Delivery recorded successfully for DR {$dr_number}.";
+            $_SESSION['success'] = "Delivery recorded successfully for DR {$dr_number}." . ($isOverShipment ? ' (over shipment)' : '');
             header('Location: ?controller=warehouse&action=deliveries');
             exit;
         } catch (\Exception $e) {
@@ -1520,9 +1541,24 @@ class WarehouseController {
         if (!$po_id && !empty($dr_deliveries[0]['po_id'])) {
             $po_id = $dr_deliveries[0]['po_id'];
         }
+        $rawPallets = $_GET['pallets'] ?? null;
+        $pallets = null;
+        if ($rawPallets !== null && $rawPallets !== '' && ctype_digit((string)$rawPallets)) {
+            $pallets = intval($rawPallets);
+            try {
+                $conn = \App\Core\BaseModel::getConnection();
+                $stmt = $conn->prepare("UPDATE deliveries SET pallet_count = ? WHERE dr_number = ? AND `remove` = 0");
+                $stmt->execute([$pallets, $dr_number]);
+            } catch (\Exception $e) {
+                error_log('printDRPreview pallet_count save error: ' . $e->getMessage());
+            }
+        } else {
+            $pallets = $dr_deliveries[0]['pallet_count'] ?? null;
+        }
         $data['po'] = $po_id ? $this->warehouseModel->getPurchaseOrderById($po_id) : null;
         $data['dr_deliveries'] = $dr_deliveries;
         $data['dr_number'] = $dr_number;
+        $data['pallets'] = $pallets;
         extract($data);
         include __DIR__ . "/../views/deliveries/print_dr_preview.php";
         exit;
@@ -1729,18 +1765,30 @@ class WarehouseController {
         ];
         $deliveries = $this->warehouseModel->getDeliveryReportData($filters);
 
-        header('Content-Type: text/csv; charset=UTF-8');
-        header('Content-Disposition: attachment; filename="delivery_report_' . date('Y-m-d') . '.csv"');
-        $output = fopen('php://output', 'w');
-        fprintf($output, chr(0xEF).chr(0xBB).chr(0xBF));
-
-        fputcsv($output, ['#', 'DR Number', 'SI Number', 'Customer', 'PO Number', 'Item Code', 'Item', 'Lot Number', 'Quantity', 'Cases', 'Plate No.', 'Vehicle', 'Logistic Provider', 'Type', 'Delivery Date', 'Delivered By', 'Remarks']);
+        $xlsx = new XlsxExport();
+        $xlsx->addSheet('Delivery Report');
+        $xlsx->addRow(['DELIVERY REPORT'], 2);
+        $xlsx->addMerge('A', 1, 'I', 1);
+        $xlsx->addRow([
+            ['value' => 'SI Number', 'style' => 2],
+            ['value' => 'Customer', 'style' => 2],
+            ['value' => 'DR Date', 'style' => 2],
+            ['value' => 'DR Number', 'style' => 2],
+            ['value' => 'Item Code', 'style' => 2],
+            ['value' => 'Item Name', 'style' => 2],
+            ['value' => 'Qty Delivered (Case)', 'style' => 2],
+            ['value' => 'Lot Number', 'style' => 2],
+            ['value' => 'Multiplier (PCS to CS)', 'style' => 2],
+        ], 2);
+        $headerRow = 2;
+        $xlsx->setAutoFilter('A', $headerRow, 'H', $headerRow);
         $rowNum = 0;
         foreach ($deliveries as $d) {
             $lotItems = json_decode($d['lot_items'] ?? '[]', true);
             if (!is_array($lotItems) || count($lotItems) === 0) {
                 $lotItems = [[
                     'item_description' => $d['item_description'] ?? 'Unknown',
+                    'item_code' => $d['item_code'] ?? '',
                     'lot_number' => $d['lot_number'] ?? '—',
                     'qty' => $d['delivery_quantity'] ?? 0,
                     'actual_uom_conversion' => $d['actual_uom_conversion'] ?? null,
@@ -1752,33 +1800,24 @@ class WarehouseController {
                 $rowNum++;
                 $qty = intval($li['qty'] ?? 0);
                 $conv = $li['actual_uom_conversion'] ?? $li['uom_conversion'] ?? null;
-                $uom = $li['item_uom'] ?? '';
-                $cases = ($conv && $uom !== 'CS') ? floor($qty / $conv) . ' CS' : '';
-                $remarks = $d['report_remarks'] ?? $d['remarks'] ?? '';
-                fputcsv($output, [
-                    $rowNum,
-                    $d['dr_number'] ?? '',
+                $multiplier = ($conv && intval($conv) > 0) ? intval($conv) : '';
+                $qtyCs = ($conv && intval($conv) > 0) ? intval(floor($qty / intval($conv))) : $qty;
+                $xlsx->addRow([
                     $d['si_number'] ?? '',
                     $d['customer_name'] ?? '',
-                    $d['customer_po_number'] ?? '',
+                    !empty($d['delivery_date']) ? date('Y-m-d', strtotime($d['delivery_date'])) : '',
+                    $d['dr_number'] ?? '',
                     $li['item_code'] ?? '',
                     $li['item_description'] ?? '',
+                    $qtyCs,
                     $li['lot_number'] ?? '',
-                    $qty,
-                    $cases,
-                    $d['plate_number'] ?? '',
-                    $d['vehicle_type'] ?? '',
-                    $d['logistic_provider'] ?? '',
-                    $d['production_type'] ?? '',
-                    $d['delivery_date'] ?? '',
-                    $d['delivered_by_name'] ?? '',
-                    $remarks
+                    $multiplier
                 ]);
             }
         }
+        $xlsx->autoFitColumns();
 
-        fclose($output);
-        exit;
+        $xlsx->download('delivery_report_' . date('Y-m-d') . '.xlsx');
     }
 
     public function exportReports() {
@@ -1805,6 +1844,8 @@ class WarehouseController {
         $filterPo = $_GET['po_filter'] ?? '';
         $filterItem = $_GET['item_filter'] ?? '';
         $filterStatus = $_GET['status_filter'] ?? '';
+        $filterDateFrom = $_GET['date_from'] ?? '';
+        $filterDateTo = $_GET['date_to'] ?? '';
 
         $filteredItems = $poItemSummary;
         if ($filterSearch !== '') {
@@ -1813,6 +1854,7 @@ class WarehouseController {
                 str_contains(strtolower($i['customer_name'] ?? ''), $searchLower)
                 || str_contains(strtolower($i['customer_po_number'] ?? ''), $searchLower)
                 || str_contains(strtolower($i['item_description'] ?? ''), $searchLower)
+                || str_contains(strtolower($i['item_code'] ?? ''), $searchLower)
             );
         }
         if ($filterPo !== '') {
@@ -1826,18 +1868,27 @@ class WarehouseController {
                 $p = intval($i['produced_quantity']);
                 $d = intval($i['delivered_quantity']);
                 $q = intval($i['po_qty']);
-                if ($filterStatus === 'completed') return $d >= $q;
-                if ($filterStatus === 'in-progress') return $p > 0 && ($p < $q || $d < $q);
-                if ($filterStatus === 'pending') return $p === 0;
+                $isClosed = ($d >= $q && $q > 0) || intval($i['manually_closed'] ?? 0) === 1 || intval($i['po_manually_closed'] ?? 0) === 1;
+                if ($filterStatus === 'closed') return $isClosed;
+                if ($filterStatus === 'open') return !$isClosed;
                 return true;
             });
+        }
+        $filteredItems = array_values($filteredItems);
+        if ($filterDateFrom !== '') {
+            $filteredItems = array_filter($filteredItems, fn($i) => !empty($i['po_date']) && date('Y-m-d', strtotime($i['po_date'])) >= $filterDateFrom);
+        }
+        if ($filterDateTo !== '') {
+            $filteredItems = array_filter($filteredItems, fn($i) => !empty($i['po_date']) && date('Y-m-d', strtotime($i['po_date'])) <= $filterDateTo);
         }
         $filteredItems = array_values($filteredItems);
 
         $xlsx = new XlsxExport();
 
         $weekFrom = ($weekOffset * 12) + 1;
+        $sheet = $_GET['sheet'] ?? '';
 
+        if ($sheet === '' || $sheet === 'weekly') {
         $xlsx->addSheet('Weekly Delivery Graph');
         $xlsx->addRow(['WEEKLY DELIVERY GRAPH'], 1);
         $xlsx->addMerge('A', 1, 'E', 1);
@@ -1856,41 +1907,151 @@ class WarehouseController {
             $weekNum++;
         }
         $xlsx->autoFitColumns();
+        }
 
+        if ($sheet === '' || $sheet === 'po_items') {
         $xlsx->addSheet('PO Item Summary');
-        $xlsx->addRow(['PO ITEM SUMMARY'], 1);
-        $xlsx->addMerge('A', 1, 'I', 1);
-        $poHeaderRow = $xlsx->addRow(['Customer', 'PO Number', 'Item Code', 'Item', 'PO Qty', 'Produced', 'Delivered', 'Balance', 'Status'], 2);
-        $xlsx->setAutoFilter('A', $poHeaderRow, 'I', $poHeaderRow);
+
+        // --- Column selection (from export preview modal) ---
+        $colLabels = [
+            'customer' => 'Customer',
+            'po_number' => 'PO#',
+            'po_date' => 'PO Date',
+            'item_code' => 'Item Code',
+            'item' => 'Item Name',
+            'order_qty' => 'Order Qty',
+            'delivered_qty' => 'Delivered Qty',
+            'balance_qty' => 'Balance Qty',
+            'status' => 'Status',
+        ];
+        $allColKeys = array_keys($colLabels);
+        $requestedCols = isset($_GET['cols']) ? (array)$_GET['cols'] : $allColKeys;
+        $cols = array_values(array_intersect($allColKeys, $requestedCols));
+        if (empty($cols)) $cols = $allColKeys;
+
+        $rows = [];
         foreach ($filteredItems as $item) {
             $conv = intval($item['uom_conversion'] ?? 0);
-            $ordered = intval($item['po_qty']);
-            $produced = intval($item['produced_quantity']);
-            $delivered = intval($item['delivered_quantity']);
-            $balance = $ordered - $delivered;
-            if ($conv > 0) {
-                $ordered = floor($ordered / $conv);
-                $produced = floor($produced / $conv);
-                $delivered = floor($delivered / $conv);
-                $balance = floor($balance / $conv);
-            }
-            if ($delivered >= $ordered) {
-                $status = 'Completed';
-            } elseif ($produced > 0) {
-                $status = 'In Progress';
+            $orderedPcs = intval($item['po_qty']);
+            $deliveredPcs = intval($item['delivered_quantity']);
+            $balancePcs = max(0, $orderedPcs - $deliveredPcs);
+            $orderedCs = $conv > 0 ? intval(floor($orderedPcs / $conv)) : $orderedPcs;
+            $deliveredCs = $conv > 0 ? intval(floor($deliveredPcs / $conv)) : $deliveredPcs;
+            $balanceCs = $conv > 0 ? intval(floor($balancePcs / $conv)) : $balancePcs;
+
+            $itemManuallyClosed = intval($item['manually_closed'] ?? 0) === 1;
+            $poManuallyClosed = intval($item['po_manually_closed'] ?? 0) === 1;
+            if ($deliveredPcs >= $orderedPcs || $itemManuallyClosed || $poManuallyClosed) {
+                $status = 'Closed';
             } else {
-                $status = 'Pending';
+                $status = 'Open';
             }
-            $xlsx->addRow([
-                $item['customer_name'] ?? '',
-                $item['customer_po_number'] ?? '',
-                $item['item_code'] ?? '',
-                $item['item_description'] ?? '',
-                $ordered, $produced, $delivered, $balance, $status
-            ]);
+
+            $values = [
+                'customer' => $item['customer_name'] ?? '',
+                'po_number' => $item['customer_po_number'] ?? '',
+                'po_date' => $item['po_date'] ? date('Y-m-d', strtotime($item['po_date'])) : '',
+                'item_code' => $item['item_code'] ?? '',
+                'item' => $item['item_description'] ?? '',
+                'order_qty' => [$orderedPcs, $orderedCs],
+                'delivered_qty' => [$deliveredPcs, $deliveredCs],
+                'balance_qty' => [$balancePcs, $balanceCs],
+                'status' => $status,
+            ];
+            $rows[] = $values;
+        }
+
+        // --- Sorting ---
+        $sort = $_GET['sort'] ?? 'customer';
+        if (!in_array($sort, ['customer', 'po_number', 'po_date', 'item', 'item_code', 'status'])) $sort = 'customer';
+        $statusRank = ['Open' => 0, 'Closed' => 1];
+        usort($rows, function($a, $b) use ($sort, $statusRank) {
+            $av = $a[$sort];
+            $bv = $b[$sort];
+            if (is_array($av)) $av = $av[0];
+            if (is_array($bv)) $bv = $bv[0];
+            if ($sort === 'status') return $statusRank[$av] <=> $statusRank[$bv];
+            if ($sort === 'po_date') return strcmp($av, $bv);
+            return strcasecmp((string)$av, (string)$bv);
+        });
+
+        // --- Header (two-row grouped layout when any qty pair is selected) ---
+        $hasPairs = count(array_intersect(['order_qty', 'delivered_qty', 'balance_qty'], $cols)) > 0;
+        $simpleKeys = ['customer', 'po_number', 'po_date', 'item', 'item_code', 'status'];
+        $pairKeys = ['order_qty', 'delivered_qty', 'balance_qty'];
+
+        $colLetter = function($n) {
+            $r = '';
+            while ($n >= 0) { $r = chr(65 + ($n % 26)) . $r; $n = intdiv($n, 26) - 1; }
+            return $r;
+        };
+        $totalCols = 0;
+        foreach ($cols as $c) {
+            $totalCols += in_array($c, $pairKeys) ? 2 : 1;
+        }
+        $lastCol = $colLetter($totalCols - 1);
+
+        $xlsx->addRow(['PO ITEM SUMMARY'], 2);
+        $xlsx->addMerge('A', 1, $lastCol, 1);
+
+        if ($hasPairs) {
+            $headerRow1 = [];
+            $headerRow2 = [];
+            $colIdx = 0;
+            foreach ($cols as $col) {
+                if (in_array($col, $simpleKeys)) {
+                    $headerRow1[] = ['value' => $colLabels[$col], 'style' => 2];
+                    $headerRow2[] = ['value' => '', 'style' => 2];
+                    $colIdx++;
+                } else {
+                    $headerRow1[] = ['value' => $colLabels[$col], 'style' => 2];
+                    $headerRow1[] = ['value' => '', 'style' => 2];
+                    $headerRow2[] = ['value' => 'PCS', 'style' => 2];
+                    $headerRow2[] = ['value' => 'CS', 'style' => 2];
+                    $colIdx += 2;
+                }
+            }
+            $xlsx->addRow($headerRow1, 2);
+            $xlsx->addRow($headerRow2, 2);
+            $colIdx = 0;
+            foreach ($cols as $col) {
+                if (in_array($col, $simpleKeys)) {
+                    $xlsx->addMerge($colLetter($colIdx), 2, $colLetter($colIdx), 3);
+                    $colIdx++;
+                } else {
+                    $xlsx->addMerge($colLetter($colIdx), 2, $colLetter($colIdx + 1), 2);
+                    $colIdx += 2;
+                }
+            }
+            $xlsx->setAutoFilter('A', 3, $lastCol, 3);
+        } else {
+            $headerRow = [];
+            foreach ($cols as $col) {
+                $headerRow[] = ['value' => $colLabels[$col], 'style' => 2];
+            }
+            $xlsx->addRow($headerRow, 2);
+            $xlsx->setAutoFilter('A', 2, $lastCol, 2);
+        }
+
+        foreach ($rows as $values) {
+            $rowCells = [];
+            foreach ($cols as $col) {
+                $v = $values[$col];
+                if (is_array($v)) {
+                    $rowCells[] = $v[0];
+                    $rowCells[] = $v[1];
+                } elseif ($col === 'po_date' && (($filterDateFrom !== '' && $v === $filterDateFrom) || ($filterDateTo !== '' && $v === $filterDateTo))) {
+                    $rowCells[] = ['value' => $v, 'style' => 5];
+                } else {
+                    $rowCells[] = $v;
+                }
+            }
+            $xlsx->addRow($rowCells);
         }
         $xlsx->autoFitColumns();
+        }
 
+        if ($sheet === '' || $sheet === 'stock') {
         $xlsx->addSheet('Stock on Hand');
         $xlsx->addRow(['STOCK ON HAND'], 1);
         $xlsx->addMerge('A', 1, 'G', 1);
@@ -1915,8 +2076,13 @@ class WarehouseController {
             ]);
         }
         $xlsx->autoFitColumns();
+        }
 
-        $xlsx->download('warehouse_reports_' . date('Y-m-d') . '.xlsx');
+        $sheetFileNames = ['weekly' => 'weekly-deliveries', 'po_items' => 'po-item-summary', 'stock' => 'stock-on-hand'];
+        $filename = isset($sheetFileNames[$sheet])
+            ? $sheetFileNames[$sheet] . '(' . date('m/d/y') . ').xlsx'
+            : 'warehouse_reports_' . date('Y-m-d') . '.xlsx';
+        $xlsx->download($filename);
     }
 
     public function getPOItemsForAssignment() {
@@ -1962,6 +2128,9 @@ class WarehouseController {
         $targetQty = isset($_GET['target_qty']) && $_GET['target_qty'] !== '' ? floatval($_GET['target_qty']) : null;
         // Switch BOM: 0/absent = default formulation for this FG/customer.
         $selectedBomId = isset($_GET['bom_id']) && $_GET['bom_id'] !== '' ? intval($_GET['bom_id']) : 0;
+        // Quantity mode: 'standard' (BOM's standard_batch_qty, default) or
+        // 'custom' (user-entered target).
+        $qtyMode = ($_GET['qty_mode'] ?? '') === 'custom' ? 'custom' : 'standard';
         $calculate = !empty($_GET['calculate']);
         $noFgsForCustomer = false;
 
@@ -1971,9 +2140,29 @@ class WarehouseController {
             $noFgsForCustomer = true;
         }
 
-        if ($calculate && $fgItemId && $targetQty !== null && $targetQty > 0) {
+        if ($calculate && $fgItemId) {
             $bom = $this->warehouseModel->getBomForFg($fgItemId, $selectedBomId ?: null, $customerId);
-            if ($bom) {
+            if ($bom && $qtyMode === 'standard') {
+                // Standard mode: the BOM's own standard batch qty is the target.
+                $stdQty = floatval($bom['standard_batch_qty'] ?? 0);
+                if ($stdQty > 0) {
+                    $targetQty = $stdQty;
+                } else {
+                    // Ask R&D to set the missing standard batch qty (deduped per BOM).
+                    \App\Helpers\NotificationHelper::bomStandardQtyNeeded(
+                        $bom['bom_code'] ?? ('BOM #' . ($bom['bom_id'] ?? '?')),
+                        trim(($bom['fg_code'] ?? '') . ' - ' . ($bom['fg_name'] ?? '')),
+                        (int) ($bom['bom_id'] ?? 0),
+                        $_SESSION['user_id'] ?? null
+                    );
+                    $_SESSION['error'] = 'This BOM has no Standard Batch Qty set. R&D has been asked to set it — use a Custom target quantity for now.';
+                    $qtyMode = 'custom';
+                }
+            }
+        }
+
+        if ($calculate && $fgItemId && $targetQty !== null && $targetQty > 0) {
+            if (!empty($bom)) {
                 // Keep the resolved formulation in the URL so Calculate / Save /
                 // Clear round-trip the same BOM (falls back to the default).
                 $selectedBomId = (int) $bom['bom_id'];
@@ -2057,6 +2246,7 @@ class WarehouseController {
             'selectedFg' => $fgItemId,
             'selectedBomId' => $selectedBomId ?: null,
             'targetQty' => $targetQty,
+            'qtyMode' => $qtyMode,
             'didCalculate' => $calculate,
             'noFgsForCustomer' => $noFgsForCustomer,
             // legacy/PO keys kept for header actions that still reference them
@@ -4186,8 +4376,42 @@ class WarehouseController {
         // Supplier dropdown for the edit modal (all non-deleted; inactive
         // labeled in the view so an existing link is never silently dropped).
         $data['suppliers'] = $this->supplierModel->getAll(false);
+        $data['customers'] = $this->catalogModel->getCustomers();
         $data['page_title'] = 'Item Master List';
         $this->render('items/index', $data);
+    }
+
+    /** Item-modal helpers: normalize customer / conversion form input. */
+    private function parseCustomerIdInput($raw) {
+        $raw = trim((string) $raw);
+        if ($raw === '' || (int)$raw <= 0) {
+            return null;
+        }
+        $id = (int)$raw;
+        foreach ($this->catalogModel->getCustomers() as $c) {
+            if ((int)$c['customer_id'] === $id) {
+                return $id;
+            }
+        }
+        return null;
+    }
+
+    private function customerName($customerId) {
+        foreach ($this->catalogModel->getCustomers() as $c) {
+            if ((int)$c['customer_id'] === (int)$customerId) {
+                return $c['customer_name'] ?? '';
+            }
+        }
+        return '';
+    }
+
+    private function parseConversionInput($raw) {
+        $raw = trim((string) $raw);
+        if ($raw === '' || !is_numeric($raw)) {
+            return null;
+        }
+        $val = (int)floor((float)$raw);
+        return $val > 0 ? $val : null;
     }
 
     public function storeItem() {
@@ -4224,12 +4448,66 @@ class WarehouseController {
         }
         $soh = round((float)$soh, 4);
 
+        $customerId = $this->parseCustomerIdInput($_POST['customer_id'] ?? '');
+        $conversion = $this->parseConversionInput($_POST['uom_conversion'] ?? '');
+        if (in_array($type, ['FG', 'SFG'], true) && $customerId === null) {
+            $_SESSION['error'] = 'Customer is required for Finished Good / Semi-Finished Good items.';
+            header('Location: ?controller=warehouse&action=items');
+            exit;
+        }
+        if (!in_array($type, ['FG', 'SFG'], true)) {
+            $customerId = null;
+        }
+
+        // Adopt flow: typing a code that already exists never creates a
+        // duplicate. Unassigned FG/SFG gets customer + conversion attached
+        // to the existing row; anything else is refused with a pointer to
+        // the edit modal.
+        $existing = $this->itemImportModel->getItemByCode($code);
+        if ($existing) {
+            if (in_array($existing['item_type'], ['FG', 'SFG'], true) && $customerId !== null) {
+                if ((int)($existing['customer_id'] ?? 0) !== 0 && $existing['customer_id'] !== null) {
+                    $custName = $this->customerName($existing['customer_id']);
+                    $_SESSION['error'] = "Item {$code} already exists and is assigned to " . ($custName ?: 'a customer') . ". Edit it instead of adding a duplicate.";
+                    header('Location: ?controller=warehouse&action=items');
+                    exit;
+                }
+                if ($this->itemImportModel->isReferencedByCustomerPos($existing['item_id'])) {
+                    $_SESSION['error'] = "Item {$code} is referenced by customer POs and cannot be reassigned here.";
+                    header('Location: ?controller=warehouse&action=items');
+                    exit;
+                }
+                $this->itemImportModel->updateItem((int)$existing['item_id'], [
+                    'item_description' => $description,
+                    'item_type' => $existing['item_type'],
+                    'item_uom' => $uom,
+                    'supplier_id' => $existing['supplier_id'] ?? null,
+                    'item_amount' => $existing['item_amount'] ?? 0,
+                    'customer_id' => $customerId,
+                    'uom_conversion' => $conversion,
+                ]);
+                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'warehouse', "Existing item adopted: {$code} assigned to customer + conversion set", null, [
+                    'customer_id' => $customerId,
+                    'uom_conversion' => $conversion,
+                    'item_uom' => $uom
+                ], 'item', (int)$existing['item_id']);
+                $_SESSION['success'] = "Existing item {$code} adopted — no duplicate created. Customer and conversion were attached to it.";
+                header('Location: ?controller=warehouse&action=items');
+                exit;
+            }
+            $_SESSION['error'] = "Item {$code} already exists (type " . ($existing['item_type'] ?: '—') . "). Edit it instead of adding a duplicate.";
+            header('Location: ?controller=warehouse&action=items');
+            exit;
+        }
+
         try {
             $itemId = $this->itemImportModel->createItem([
                 'item_code' => $code,
                 'item_description' => $description,
                 'item_type' => $type,
                 'item_uom' => $uom,
+                'customer_id' => $customerId,
+                'uom_conversion' => $conversion,
                 'soh' => $soh
             ]);
         } catch (\Exception $e) {
@@ -4243,6 +4521,8 @@ class WarehouseController {
             'item_description' => $description,
             'item_type' => $type,
             'item_uom' => $uom,
+            'customer_id' => $customerId,
+            'uom_conversion' => $conversion,
             'soh' => $soh
         ], 'item', (int)$itemId);
 
@@ -4294,6 +4574,23 @@ class WarehouseController {
             exit;
         }
 
+        // Customer + conversion (FG/SFG only; other types carry neither)
+        $customerId = $this->parseCustomerIdInput($_POST['customer_id'] ?? '');
+        $conversion = $this->parseConversionInput($_POST['uom_conversion'] ?? '');
+        $oldCustomerId = (int)($item['customer_id'] ?? 0) !== 0 ? (int)$item['customer_id'] : null;
+        if (!in_array($type, ['FG', 'SFG'], true)) {
+            $customerId = null;
+        } elseif ($customerId === null) {
+            $_SESSION['error'] = 'Customer is required for Finished Good / Semi-Finished Good items.';
+            header('Location: ' . $back);
+            exit;
+        }
+        if ($customerId !== $oldCustomerId && $this->itemImportModel->isReferencedByCustomerPos($itemId)) {
+            $_SESSION['error'] = "Item {$item['item_code']} is referenced by customer POs — its customer cannot be changed.";
+            header('Location: ' . $back);
+            exit;
+        }
+
         $supplierRaw = trim($_POST['supplier_id'] ?? '');
         $supplierId = $supplierRaw === '' ? null : (int)$supplierRaw;
         // Passthrough of the stored primary supplier is accepted even if that
@@ -4323,7 +4620,9 @@ class WarehouseController {
             'item_type' => $type,
             'item_uom' => $uom,
             'supplier_id' => $supplierId,
-            'item_amount' => $price
+            'item_amount' => $price,
+            'customer_id' => $customerId,
+            'uom_conversion' => $conversion
         ]);
         // Price follows the newly saved default supplier's latest entry.
         $this->itemImportModel->syncItemAmount($itemId);
@@ -4334,9 +4633,11 @@ class WarehouseController {
             'warehouse',
             "Item updated: {$item['item_code']}",
             ['item_description' => $item['item_description'], 'item_type' => $item['item_type'], 'item_uom' => $item['item_uom'],
-             'supplier_id' => $item['supplier_id'] ?? null, 'item_amount' => $item['item_amount'] ?? 0],
+             'supplier_id' => $item['supplier_id'] ?? null, 'item_amount' => $item['item_amount'] ?? 0,
+             'customer_id' => $item['customer_id'] ?? null, 'uom_conversion' => $item['uom_conversion'] ?? null],
             ['item_description' => $description, 'item_type' => $type, 'item_uom' => $uom,
-             'supplier_id' => $supplierId, 'item_amount' => $price],
+             'supplier_id' => $supplierId, 'item_amount' => $price,
+             'customer_id' => $customerId, 'uom_conversion' => $conversion],
             'item',
             $itemId
         );
@@ -4451,7 +4752,7 @@ class WarehouseController {
         $this->itemImportModel->syncItemAmount($itemId);
 
         AuditModel::log($_SESSION['user_id'], 'CREATE', 'admin',
-            "Price added for {$item['item_code']}: ₱" . number_format($price, 2) . " @ {$date}",
+            "Price added for {$item['item_code']}: ₱" . formatNum($price) . " @ {$date}",
             null,
             ['supplier_id' => $supplierId, 'price' => $price, 'effective_date' => $date, 'remarks' => $remarks],
             'item_price', $priceId);

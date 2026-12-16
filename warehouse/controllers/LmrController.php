@@ -141,6 +141,17 @@ class LmrController {
             exit;
         }
 
+        if (trim((string) ($header['lot_number'] ?? '')) === '') {
+            if ($isAjax) {
+                header('Content-Type: application/json');
+                echo json_encode(['success' => false, 'error' => 'Lot Number is required.']);
+                exit;
+            }
+            $_SESSION['error'] = 'Lot Number is required.';
+            header('Location: ?controller=lmr&action=create');
+            exit;
+        }
+
         $bomError = $this->validateHeaderBom($header);
         if ($bomError !== null) {
             if ($isAjax) {
@@ -295,6 +306,17 @@ class LmrController {
             exit;
         }
 
+        if (trim((string) ($header['lot_number'] ?? '')) === '') {
+            if ($isAjax) {
+                header('Content-Type: application/json');
+                echo json_encode(['success' => false, 'error' => 'Lot Number is required.']);
+                exit;
+            }
+            $_SESSION['error'] = 'Lot Number is required.';
+            header('Location: ?controller=lmr&action=edit&id=' . $lmrId);
+            exit;
+        }
+
         $bomError = $this->validateHeaderBom($header);
         if ($bomError !== null) {
             if ($isAjax) {
@@ -392,9 +414,26 @@ class LmrController {
             header('Location: ?controller=lmr&action=index');
             exit;
         }
+        if (!in_array($order['lmr_status'] ?? '', ['Planned', 'Cancelled'], true)) {
+            $_SESSION['error'] = 'Only Planned or Cancelled LMRs can be released.';
+            header('Location: ?controller=lmr&action=index');
+            exit;
+        }
 
         $breakdown = $this->lmrModel->getLmrBomBreakdown($id);
         $validation = $this->lmrModel->validateMoRelease($id);
+
+        // Re-release context: was this LMR cancelled, and has it been edited
+        // since? Compare the LMR's updated_at with the latest CANCEL audit
+        // row — any edit after the cancel bumps updated_at past it.
+        $isReRelease = ($order['lmr_status'] ?? '') === 'Cancelled';
+        $unchangedSinceCancel = false;
+        if ($isReRelease) {
+            $lastCancelAt = $this->lmrModel->getLastCancelTime($id);
+            if ($lastCancelAt !== null) {
+                $unchangedSinceCancel = (strtotime($order['updated_at'] ?? '') <= strtotime($lastCancelAt));
+            }
+        }
 
         $data = [
             'page_title' => 'Confirm Release LMR',
@@ -403,6 +442,8 @@ class LmrController {
             'breakdown' => $breakdown,
             'validation' => $validation,
             'isAdmin' => ($_SESSION['department'] ?? '') === 'admin',
+            'isReRelease' => $isReRelease,
+            'unchangedSinceCancel' => $unchangedSinceCancel,
         ];
         $this->render('lmr/release_confirm', $data);
     }
@@ -422,6 +463,18 @@ class LmrController {
         if (!$order) {
             $_SESSION['error'] = 'LMR not found.';
             header('Location: ?controller=lmr&action=index');
+            exit;
+        }
+        if (!in_array($order['lmr_status'] ?? '', ['Planned', 'Cancelled'], true)) {
+            $_SESSION['error'] = 'Only Planned or Cancelled LMRs can be released.';
+            header('Location: ?controller=lmr&action=index');
+            exit;
+        }
+        $isReRelease = ($order['lmr_status'] ?? '') === 'Cancelled';
+
+        if (trim((string) ($order['lot_number'] ?? '')) === '') {
+            $_SESSION['error'] = 'Cannot release LMR-' . htmlspecialchars($order['lmr_number']) . ': Lot Number is required. Edit the LMR to set its lot number first.';
+            header('Location: ?controller=lmr&action=release&id=' . $id);
             exit;
         }
 
@@ -458,6 +511,12 @@ class LmrController {
         try {
             \App\Core\BaseModel::beginTransaction();
 
+            // Re-release of a cancelled LMR: restore the operator's previous
+            // lot selections so the same lots are issued again.
+            if ($isReRelease) {
+                $this->lmrModel->reactivateLotAllocations($id);
+            }
+
             $this->lmrModel->updateStatus($id, 'Released');
             $this->lmrModel->consumeMaterials($id);
 
@@ -472,13 +531,13 @@ class LmrController {
         if (!$isForceRelease) {
             AuditModel::log(
                 $_SESSION['user_id'], 'RELEASE', 'lmr',
-                'Released LMR ' . $order['lmr_number'],
+                ($isReRelease ? 'Re-released LMR ' : 'Released LMR ') . $order['lmr_number'],
                 null, ['lmr_status' => $order['lmr_status']],
                 'lmr_order', $id
             );
         }
 
-        $_SESSION['success'] = 'LMR ' . htmlspecialchars($order['lmr_number']) . ' released successfully. Materials issued to production from inventory.';
+        $_SESSION['success'] = 'LMR ' . htmlspecialchars($order['lmr_number']) . ($isReRelease ? ' re-released' : ' released') . ' successfully. Materials issued to production from inventory.';
         header('Location: ?controller=lmr&action=index');
         exit;
     }
@@ -552,6 +611,7 @@ class LmrController {
             'items' => $this->lmrModel->getItemsForDisplay($id),
             'breakdown' => $this->lmrModel->getLmrBomBreakdown($id),
             'documentId' => 'LMR-' . $order['lmr_number'],
+            'canPrint' => in_array($order['lmr_status'] ?? '', ['Released', 'Completed'], true),
         ];
 
         extract($data);

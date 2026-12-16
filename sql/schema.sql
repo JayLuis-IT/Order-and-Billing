@@ -119,6 +119,20 @@ CREATE TABLE IF NOT EXISTS `backloads` (
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
+/*!50001 CREATE VIEW `customer_finished_goods` AS SELECT
+ 1 AS `item_id`,
+  1 AS `item_code`,
+  1 AS `item_description`,
+  1 AS `item_type`,
+  1 AS `customer_id`,
+  1 AS `item_uom`,
+  1 AS `uom_conversion`,
+  1 AS `item_size`,
+  1 AS `item_amount`,
+  1 AS `date_created`,
+  1 AS `status`,
+  1 AS `remove`,
+  1 AS `last_update` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -274,6 +288,7 @@ CREATE TABLE IF NOT EXISTS `fg_boms` (
   `batch_qty` decimal(15,4) NOT NULL DEFAULT 1.0000,
   `batch_uom` varchar(20) NOT NULL DEFAULT 'PCS',
   `batch_unit_divisor` decimal(15,4) NOT NULL DEFAULT 1000.0000,
+  `standard_batch_qty` decimal(15,4) DEFAULT NULL,
   `is_legacy_formula` tinyint(1) NOT NULL DEFAULT 0,
   `status` enum('active','inactive') NOT NULL DEFAULT 'active',
   `is_default` tinyint(1) NOT NULL DEFAULT 0,
@@ -857,7 +872,10 @@ CREATE TABLE IF NOT EXISTS `purchase_order_items` (
   `quantity` int(11) NOT NULL,
   `produced_quantity` int(11) DEFAULT 0 COMMENT 'Produced quantity per item',
   `delivered_quantity` int(11) DEFAULT 0 COMMENT 'Delivered quantity per item',
+  `delivered_before_close` int(11) DEFAULT NULL COMMENT 'Delivered quantity saved before manual close, restored on reopen',
   `unit_price` decimal(15,2) NOT NULL,
+  `manually_closed` tinyint(1) NOT NULL DEFAULT 0,
+  `closed_at` datetime DEFAULT NULL,
   PRIMARY KEY (`poi_id`),
   KEY `po_id` (`po_id`),
   KEY `item_id` (`item_id`),
@@ -889,6 +907,8 @@ CREATE TABLE IF NOT EXISTS `purchase_orders` (
   `produced_quantity` int(11) DEFAULT 0,
   `delivered_quantity` int(11) DEFAULT 0,
   `remove` tinyint(1) NOT NULL DEFAULT 0,
+  `manually_closed` tinyint(1) NOT NULL DEFAULT 0,
+  `closed_at` datetime DEFAULT NULL,
   PRIMARY KEY (`po_id`),
   UNIQUE KEY `uk_purchase_orders_job_order` (`job_order_no`),
   KEY `customer_id` (`customer_id`),
@@ -1165,6 +1185,52 @@ CREATE TABLE IF NOT EXISTS `receiving_items` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `rnd_lmr_documents`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `rnd_lmr_documents` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `folder_id` int(11) NOT NULL,
+  `original_name` varchar(255) NOT NULL,
+  `stored_path` varchar(255) NOT NULL,
+  `version` varchar(50) DEFAULT NULL,
+  `is_published` tinyint(1) NOT NULL DEFAULT 0,
+  `notes` text DEFAULT NULL,
+  `uploaded_by` int(11) NOT NULL,
+  `file_size` int(11) NOT NULL DEFAULT 0,
+  `remove` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_lmr_doc_folder` (`folder_id`),
+  CONSTRAINT `fk_lmr_doc_folder` FOREIGN KEY (`folder_id`) REFERENCES `rnd_lmr_folders` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `rnd_lmr_folders`
+--
+
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE IF NOT EXISTS `rnd_lmr_folders` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `parent_id` int(11) DEFAULT NULL,
+  `name` varchar(150) NOT NULL,
+  `notes` text DEFAULT NULL,
+  `created_by` int(11) NOT NULL,
+  `remove` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `fk_lmr_folder_parent` (`parent_id`),
+  CONSTRAINT `fk_lmr_folder_parent` FOREIGN KEY (`parent_id`) REFERENCES `rnd_lmr_folders` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `sales_orders`
 --
 
@@ -1388,6 +1454,17 @@ CREATE TABLE IF NOT EXISTS `users` (
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
+/*!50001 CREATE VIEW `view_inventory_status` AS SELECT
+ 1 AS `item_id`,
+  1 AS `item_code`,
+  1 AS `item_description`,
+  1 AS `item_type`,
+  1 AS `item_uom`,
+  1 AS `reorder_level`,
+  1 AS `total_soh`,
+  1 AS `total_allocated`,
+  1 AS `available_stock`,
+  1 AS `inventory_status` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -1396,6 +1473,12 @@ SET character_set_client = @saved_cs_client;
 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8;
+/*!50001 CREATE VIEW `vw_lmr_available_stock` AS SELECT
+ 1 AS `item_id`,
+  1 AS `site_code`,
+  1 AS `lot_number`,
+  1 AS `available_qty`,
+  1 AS `last_updated` */;
 SET character_set_client = @saved_cs_client;
 
 --
@@ -1410,7 +1493,7 @@ SET character_set_client = @saved_cs_client;
 /*!50001 SET character_set_results     = utf8mb4 */;
 /*!50001 SET collation_connection      = utf8mb4_general_ci */;
 /*!50001 CREATE ALGORITHM=UNDEFINED */
-/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50013 SQL SECURITY DEFINER */
 /*!50001 VIEW `customer_finished_goods` AS select `items`.`item_id` AS `item_id`,`items`.`item_code` AS `item_code`,`items`.`item_description` AS `item_description`,`items`.`item_type` AS `item_type`,`items`.`customer_id` AS `customer_id`,`items`.`item_uom` AS `item_uom`,`items`.`uom_conversion` AS `uom_conversion`,`items`.`item_size` AS `item_size`,`items`.`item_amount` AS `item_amount`,`items`.`date_created` AS `date_created`,`items`.`status` AS `status`,`items`.`remove` AS `remove`,`items`.`last_update` AS `last_update` from `items` where `items`.`item_type` = 'FG' and `items`.`customer_id` is not null and `items`.`customer_id` <> 0 */;
 /*!50001 SET character_set_client      = @saved_cs_client */;
 /*!50001 SET character_set_results     = @saved_cs_results */;
@@ -1428,7 +1511,7 @@ SET character_set_client = @saved_cs_client;
 /*!50001 SET character_set_results     = utf8mb4 */;
 /*!50001 SET collation_connection      = utf8mb4_general_ci */;
 /*!50001 CREATE ALGORITHM=UNDEFINED */
-/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50013 SQL SECURITY DEFINER */
 /*!50001 VIEW `view_inventory_status` AS select `i`.`item_id` AS `item_id`,`i`.`item_code` AS `item_code`,`i`.`item_description` AS `item_description`,`i`.`item_type` AS `item_type`,`i`.`item_uom` AS `item_uom`,`i`.`reorder_level` AS `reorder_level`,coalesce(sum(`ib`.`qty_on_hand`),0) AS `total_soh`,coalesce(sum(`ib`.`qty_allocated`),0) AS `total_allocated`,coalesce(sum(`ib`.`qty_on_hand`),0) - coalesce(sum(`ib`.`qty_allocated`),0) AS `available_stock`,case when coalesce(sum(`ib`.`qty_on_hand`),0) - coalesce(sum(`ib`.`qty_allocated`),0) <= 0 then 'OUT OF STOCK' when coalesce(sum(`ib`.`qty_on_hand`),0) - coalesce(sum(`ib`.`qty_allocated`),0) <= `i`.`reorder_level` then 'LOW STOCK' else 'IN STOCK' end AS `inventory_status` from (`items` `i` left join `inventory_balances` `ib` on(`i`.`item_id` = `ib`.`item_id`)) group by `i`.`item_id` */;
 /*!50001 SET character_set_client      = @saved_cs_client */;
 /*!50001 SET character_set_results     = @saved_cs_results */;
@@ -1446,7 +1529,7 @@ SET character_set_client = @saved_cs_client;
 /*!50001 SET character_set_results     = utf8mb4 */;
 /*!50001 SET collation_connection      = utf8mb4_general_ci */;
 /*!50001 CREATE ALGORITHM=UNDEFINED */
-/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+/*!50013 SQL SECURITY DEFINER */
 /*!50001 VIEW `vw_lmr_available_stock` AS select `inventory_stock`.`item_id` AS `item_id`,`inventory_stock`.`site_code` AS `site_code`,`inventory_stock`.`lot_number` AS `lot_number`,sum(`inventory_stock`.`qty_on_hand`) AS `available_qty`,max(`inventory_stock`.`updated_at`) AS `last_updated` from `inventory_stock` where `inventory_stock`.`status` = 'PASSED' and `inventory_stock`.`qty_on_hand` > 0 group by `inventory_stock`.`item_id`,`inventory_stock`.`site_code`,`inventory_stock`.`lot_number` */;
 /*!50001 SET character_set_client      = @saved_cs_client */;
 /*!50001 SET character_set_results     = @saved_cs_results */;

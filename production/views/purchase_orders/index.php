@@ -164,6 +164,7 @@
                                 <th>UOM</th>
                                 <th>Quantity</th>
                                 <th>Progress</th>
+                                <th class="text-end">Remaining</th>
                             </tr>
                         </thead>
                         <tbody id="viewPOItems">
@@ -251,6 +252,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             const barClass = itemPercent >= 100 ? 'bg-success' : 'bg-warning';
                             const barWidth = Math.min(itemPercent, 100);
                             const lineTotal = item.quantity * item.unit_price;
+                            const remaining = Math.max(0, qty - (item.delivered_quantity || 0));
                             const row = '<tr>' +
                                 '<td>' + (item.item_code || '-') + '</td>' +
                                 '<td>' + (item.item_description || '-') + '</td>' +
@@ -264,11 +266,12 @@ document.addEventListener('DOMContentLoaded', function() {
                                         '<small class="text-muted">' + itemProduced + '/' + qty + ' pcs</small>' +
                                     '</div>' +
                                 '</td>' +
+                                '<td class="text-end">' + remaining.toLocaleString() + ' pcs</td>' +
                                 '</tr>';
                             tbody.innerHTML += row;
                         });
                     } else {
-                        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">No items found</td></tr>';
+                        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">No items found</td></tr>';
                     }
 
                     var lotSelect = document.getElementById('lotTrackerItem');

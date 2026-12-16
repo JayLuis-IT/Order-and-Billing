@@ -20,6 +20,7 @@ if (!empty($mrpSection['components'])) {
     }
 }
 $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSection['components']);
+$qtyMode = ($qtyMode ?? 'standard') === 'custom' ? 'custom' : 'standard';
 ?>
 <style>
 .mrp-section { page-break-inside: avoid; margin-bottom: 20px; }
@@ -127,7 +128,9 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
                         <?php else: ?>
                         <option value="">-- Select Finished Good / SFG --</option>
                         <?php foreach ($fgOptions as $fg): ?>
-                        <option value="<?= $fg['item_id'] ?>" <?= ($selectedFg == $fg['item_id']) ? 'selected' : '' ?>>
+                        <option value="<?= $fg['item_id'] ?>"
+                                data-standard-qty="<?= (float) ($fg['standard_batch_qty'] ?? 0) ?>"
+                                <?= ($selectedFg == $fg['item_id']) ? 'selected' : '' ?>>
                             <?= htmlspecialchars($fg['item_code'] . ' — ' . $fg['item_description']) ?>
                         </option>
                         <?php endforeach; ?>
@@ -140,16 +143,23 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
                 </div>
             </div>
 
-            <!-- Target quantity with the Clear button nested in its input-group -->
+            <!-- Target quantity: Standard (BOM's standard batch qty, default) or Custom (user-entered) -->
             <div class="col-xl-2 col-md-2">
                 <label class="form-label fw-bold">Target Quantity / To Produce</label>
-                <div class="input-group">
-                    <input type="number" name="target_qty" id="mrpTargetQty" class="form-control"
-                           min="0" step="any" placeholder="e.g. 10000"
-                           value="<?= $targetQty !== null && $targetQty !== '' ? htmlspecialchars($targetQty) : '' ?>">
-                    <button type="button" id="btnClearMrp" class="btn btn-outline-secondary" title="Clear inputs">
-                        <i class="bi bi-x-lg"></i>
-                    </button>
+                <select name="qty_mode" id="qtyModeSelect" class="form-select"
+                        aria-label="Quantity mode">
+                    <option value="standard" <?= $qtyMode === 'standard' ? 'selected' : '' ?>>Standard</option>
+                    <option value="custom" <?= $qtyMode === 'custom' ? 'selected' : '' ?>>Custom</option>
+                </select>
+                <div id="customQtyWrap">
+                    <div class="input-group">
+                        <input type="number" name="target_qty" id="mrpTargetQty" class="form-control"
+                               min="0" step="any" placeholder="e.g. 10000"
+                               value="<?= $targetQty !== null && $targetQty !== '' ? htmlspecialchars($targetQty) : '' ?>">
+                        <button type="button" id="btnClearMrp" class="btn btn-outline-secondary" title="Clear inputs">
+                            <i class="bi bi-x-lg"></i>
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -615,6 +625,10 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
                 customer_id: <?= (int)($selectedCustomer ?? 0) ?>,
                 fg_item_id: <?= (int)($selectedFg ?? 0) ?>,
                 target_qty: <?= json_encode((string)($targetQty ?? '')) ?>,
+                qty_mode: (function () {
+                    var el = document.getElementById('qtyModeSelect');
+                    return el ? el.value : 'standard';
+                })(),
                 // BOM the on-screen calculation actually used (server-resolved
                 // at render: explicit Switch BOM choice or the default).
                 bom_id: <?= (int)($selectedBomId ?? 0) ?>,
@@ -801,6 +815,8 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
             }
             if (!fgId) {
                 boms = [];
+                window.__mrpBoms = boms;
+                document.dispatchEvent(new Event('mrp-boms-loaded'));
                 hideSwitchButton();
                 renderBomList();
                 updateCurrentBomLabel();
@@ -820,16 +836,22 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
                     if (activeFgId !== fgId) return;
                     if (!res.success) {
                         boms = [];
+                        window.__mrpBoms = boms;
+                        document.dispatchEvent(new Event('mrp-boms-loaded'));
                         hideSwitchButton();
                         updateCurrentBomLabel();
                         return;
                     }
                     boms = res.boms || [];
+                    window.__mrpBoms = boms;
+                    document.dispatchEvent(new Event('mrp-boms-loaded'));
                     updateBomSwitchButton(boms);
                     updateCurrentBomLabel();
                 })
                 .catch(function () {
                     boms = [];
+                    window.__mrpBoms = boms;
+                    document.dispatchEvent(new Event('mrp-boms-loaded'));
                     hideSwitchButton();
                     updateCurrentBomLabel();
                 });
@@ -841,6 +863,7 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
             bomIdInput.value = '';
             hideSwitchButton();
             loadBomList();
+            document.dispatchEvent(new Event('mrp-boms-loaded'));
         });
         loadBomList();
 
@@ -909,6 +932,7 @@ $showSaveBtn = !empty($didCalculate) && !empty($mrpSection) && !empty($mrpSectio
         // ── Use This BOM: pin the choice, then recalculate ────────────────────
         var useBom = function (bomId) {
             bomIdInput.value = String(bomId);
+            document.dispatchEvent(new Event('mrp-boms-loaded'));
             renderBomList();
             if (modal) modal.hide();
 
@@ -956,4 +980,73 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 });
+
+// Quantity mode: Standard (BOM's standard batch qty as target, default) or
+// Custom (user-entered target). The custom field is only shown when Custom is
+// selected; in Standard mode the input stays hidden but carries the BOM's
+// standard_batch_qty — the server re-resolves it on Calculate anyway.
+(function () {
+    document.addEventListener('DOMContentLoaded', function () {
+        var modeSelect = document.getElementById('qtyModeSelect');
+        var customWrap = document.getElementById('customQtyWrap');
+        var fg = document.getElementById('mrpFg');
+        var target = document.getElementById('mrpTargetQty');
+        var bomIdInput = document.getElementById('mrpBomId');
+        if (!modeSelect || !customWrap || !target) return;
+
+        var currentStdQty = function () {
+            var chosen = bomIdInput ? (parseInt(bomIdInput.value, 10) || 0) : 0;
+            if (chosen && Array.isArray(window.__mrpBoms)) {
+                for (var i = 0; i < window.__mrpBoms.length; i++) {
+                    if (parseInt(window.__mrpBoms[i].bom_id, 10) === chosen) {
+                        return parseFloat(window.__mrpBoms[i].standard_batch_qty) || 0;
+                    }
+                }
+            }
+            var opt = fg && fg.selectedIndex >= 0 ? fg.options[fg.selectedIndex] : null;
+            return opt ? (parseFloat(opt.getAttribute('data-standard-qty')) || 0) : 0;
+        };
+
+        var lastStdWarnKey = '';
+        var warnNoStandard = function () {
+            if (typeof Swal === 'undefined') return;
+            var key = (fg ? fg.value : '') + ':' + (bomIdInput ? bomIdInput.value : '');
+            if (key === lastStdWarnKey) return;   // one toast per selection
+            lastStdWarnKey = key;
+            Swal.mixin({
+                toast: true,
+                position: 'top-end',
+                showConfirmButton: false,
+                timer: 6000,
+                timerProgressBar: true
+            }).fire({
+                icon: 'warning',
+                title: 'No standard batch qty on this BOM — switch to Custom to enter one. R&D will be asked to set it.',
+                background: '#fff3cd',
+                color: '#664d03',
+                iconColor: '#664d03'
+            });
+        };
+
+        var applyMode = function () {
+            var isStandard = modeSelect.value === 'standard';
+            if (isStandard) {
+                var q = currentStdQty();
+                target.value = q > 0 ? q : '';
+                customWrap.classList.add('d-none');
+                if (fg && fg.value && q <= 0) {
+                    warnNoStandard();
+                }
+            } else {
+                target.readOnly = false;
+                target.title = '';
+                customWrap.classList.remove('d-none');
+            }
+        };
+
+        modeSelect.addEventListener('change', applyMode);
+        document.addEventListener('mrp-boms-loaded', applyMode);
+        applyMode();
+    });
+})();
 </script>

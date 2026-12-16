@@ -64,9 +64,9 @@
                     <td><?= htmlspecialchars($item['customer_name'] ?? '—') ?></td>
                     <td><span class="badge bg-secondary"><?= htmlspecialchars($item['item_code'] ?? '—') ?></span></td>
                     <td><?= htmlspecialchars($item['net_size'] ?? '—') ?></td>
-                    <td class="text-end">₱<?= number_format($item['price_per_piece'] ?? 0, 2) ?></td>
-                    <td class="text-end">₱<?= number_format($item['price_per_pack'], 2) ?></td>
-                    <td class="text-end">₱<?= number_format($item['price_per_case'], 2) ?></td>
+                    <td class="text-end">₱<?= formatNum($item['price_per_piece'] ?? 0) ?></td>
+                    <td class="text-end">₱<?= formatNum($item['price_per_pack']) ?></td>
+                    <td class="text-end">₱<?= formatNum($item['price_per_case']) ?></td>
                     <td class="text-center">
                         <span class="badge bg-<?= $item['vat_type'] === 'vat' ? 'warning' : 'info' ?>">
                             <?= $item['vat_type'] === 'vat' ? 'VAT' : 'Non-VAT' ?>

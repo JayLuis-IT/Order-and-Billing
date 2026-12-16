@@ -7,15 +7,21 @@
         <a href="?controller=lmr&action=index" class="btn btn-outline-secondary btn-sm">
             <i class="bi bi-arrow-left me-1"></i>Back to LMR List
         </a>
-        <?php if (($lmr['lmr_status'] ?? '') === 'Planned'): ?>
+        <?php if (in_array(($lmr['lmr_status'] ?? ''), ['Planned', 'Cancelled'], true)): ?>
             <a href="?controller=lmr&action=release&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-success btn-sm">
-                <i class="bi bi-send me-1"></i>Release LMR
+                <i class="bi bi-send me-1"></i><?= (($lmr['lmr_status'] ?? '') === 'Cancelled') ? 'Re-release LMR' : 'Release LMR' ?>
             </a>
         <?php endif; ?>
         <?php if (($lmr['lmr_status'] ?? '') === 'Released'): ?>
             <a href="?controller=lmr&action=printLmr&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-dark btn-sm" target="_blank">
                 <i class="bi bi-printer me-1"></i>Print LMR
             </a>
+        <?php else: ?>
+            <a href="?controller=lmr&action=printLmr&id=<?= (int) ($lmr['lmr_id'] ?? 0) ?>" class="btn btn-outline-secondary btn-sm" target="_blank" title="Preview only — printing is disabled until this LMR is released">
+                <i class="bi bi-printer me-1"></i>Preview LMR
+            </a>
+        <?php endif; ?>
+        <?php if (($lmr['lmr_status'] ?? '') === 'Released'): ?>
             <form method="POST" action="?controller=lmr&action=cancel" class="d-inline" data-confirm="Cancel this LMR and release all allocated materials back to inventory?">
                 <input type="hidden" name="lmr_id" value="<?= (int) ($lmr['lmr_id'] ?? 0) ?>">
                 <button type="submit" class="btn btn-outline-danger btn-sm">

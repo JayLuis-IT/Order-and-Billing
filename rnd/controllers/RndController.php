@@ -16,6 +16,7 @@ class RndController {
     private $bomModel;
     private $itemImportModel;
     private $supplierModel;
+    private $lmrModel;
 
     public function __construct() {
         if (!isset($_SESSION['user_id'])) {
@@ -32,6 +33,7 @@ class RndController {
         $this->bomModel = new BomModel();
         $this->itemImportModel = new ItemImportModel();
         $this->supplierModel = new SupplierModel();
+        $this->lmrModel = new \App\Models\LmrProcedureModel();
     }
 
     public function index() {
@@ -124,6 +126,7 @@ class RndController {
                 $fillVolume = floatval($_POST['fill_volume'] ?? 0);
                 $uom = trim($_POST['uom'] ?? 'PCS');
                 $batchUnitDivisor = floatval($_POST['batch_unit_divisor'] ?? 1000);
+                $standardBatchQty = floatval($_POST['standard_batch_qty'] ?? 0);
                 $customerIdInput = trim($_POST['customer_id'] ?? '');
                 if (!$fgItemId) {
                     throw new \Exception("Finished good item is required.");
@@ -143,6 +146,9 @@ class RndController {
                 }
                 if ($batchUnitDivisor <= 0) {
                     $batchUnitDivisor = 1000;
+                }
+                if ($standardBatchQty <= 0) {
+                    throw new \Exception("Standard batch qty must be greater than 0.");
                 }
                 // Multi-BOM: several formulations per FG are allowed; only the
                 // BOM code itself must stay unique for that finished good.
@@ -183,12 +189,12 @@ class RndController {
                     throw new \Exception("Please add at least one component with a valid dosage.");
                 }
 
-                $bomId = $this->bomModel->create($fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, false, $customerId, 'active');
+                $bomId = $this->bomModel->create($fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, false, $customerId, 'active', $standardBatchQty);
                 $this->bomModel->replaceBomItems($bomId, $items);
 
                 AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd',
                     'Created BOM for item #' . $fgItemId . ' with ' . count($items) . ' components',
-                    null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'components' => count($items)],
+                    null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'standard_batch_qty' => $standardBatchQty, 'components' => count($items)],
                     'bom', $bomId);
 
                 $_SESSION['success'] = 'BOM created with ' . count($items) . ' components';
@@ -234,6 +240,7 @@ class RndController {
                 $fillVolume = floatval($_POST['fill_volume'] ?? 0);
                 $uom = trim($_POST['uom'] ?? 'PCS');
                 $batchUnitDivisor = floatval($_POST['batch_unit_divisor'] ?? 1000);
+                $standardBatchQty = floatval($_POST['standard_batch_qty'] ?? 0);
                 $customerIdInput = trim($_POST['customer_id'] ?? '');
                 if (!$fgItemId) {
                     throw new \Exception("Finished good item is required.");
@@ -254,8 +261,11 @@ class RndController {
                 if ($batchUnitDivisor <= 0) {
                     $batchUnitDivisor = 1000;
                 }
-                $this->bomModel->update($id, $fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, true, $customerId, 'active');
-                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', 'Updated BOM #' . $id, null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor], 'bom', $id);
+                if ($standardBatchQty <= 0) {
+                    throw new \Exception("Standard batch qty must be greater than 0.");
+                }
+                $this->bomModel->update($id, $fgItemId, $bomCode, $fillVolume, $uom ?: 'PCS', $batchUnitDivisor, true, $customerId, 'active', $standardBatchQty);
+                AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', 'Updated BOM #' . $id, null, ['fg_item_id' => $fgItemId, 'bom_code' => $bomCode, 'customer_id' => $customerId, 'fill_volume' => $fillVolume, 'uom' => $uom, 'batch_unit_divisor' => $batchUnitDivisor, 'standard_batch_qty' => $standardBatchQty], 'bom', $id);
                 $_SESSION['success'] = 'BOM updated';
             } catch (\Exception $e) {
                 $_SESSION['error'] = $e->getMessage();
@@ -374,6 +384,79 @@ class RndController {
             echo json_encode(['error' => 'Failed to remove item']);
         }
         exit;
+    }
+
+    // ─── BOM Calculator (standalone, nothing is saved) ───────────────────────
+
+    public function bomCalculator() {
+        $data['page_title'] = 'BOM Calculator';
+
+        $allBoms = $this->bomModel->getAll();
+        $data['boms'] = array_values(array_filter($allBoms, function ($b) {
+            return ($b['status'] ?? 'active') === 'active';
+        }));
+
+        $bomId = isset($_GET['bom_id']) && $_GET['bom_id'] !== '' ? intval($_GET['bom_id']) : null;
+        $targetQty = isset($_GET['target_qty']) && $_GET['target_qty'] !== '' ? floatval($_GET['target_qty']) : null;
+        $calculate = !empty($_GET['calculate']);
+
+        $data['selectedBomId'] = $bomId;
+        $data['targetQty'] = $targetQty;
+        $data['didCalculate'] = $calculate;
+        $data['calcHeader'] = null;
+        $data['calcRows'] = [];
+
+        if ($calculate && $bomId && $targetQty !== null && $targetQty > 0) {
+            $bom = $this->bomModel->getById($bomId);
+            if ($bom) {
+                $fillVolume = floatval($bom['fill_volume'] ?? 1) ?: 1;
+                $uom = $bom['uom'] ?? 'PCS';
+                $divisor = floatval($bom['batch_unit_divisor'] ?? 1000) ?: 1000;
+                $isLegacy = !empty($bom['is_legacy_formula']);
+
+                $components = $this->bomModel->getItemsByBomId($bomId);
+                $rows = [];
+                foreach ($components as $comp) {
+                    $dosage = floatval($comp['dosage_rate'] ?? 0);
+                    $wastage = floatval($comp['wastage_allowance_pct'] ?? 0);
+                    $type = strtoupper($comp['item_type'] ?? '');
+
+                    if ($isLegacy) {
+                        $base = $dosage * ($targetQty / $fillVolume);
+                    } elseif ($type === 'RM') {
+                        $base = (($targetQty * $fillVolume) / $divisor) * ($dosage / 100);
+                    } else {
+                        $base = $targetQty * $dosage;
+                    }
+                    $required = $base * (1 + $wastage / 100);
+
+                    $rows[] = [
+                        'item_code' => $comp['rm_code'],
+                        'item_description' => $comp['rm_name'],
+                        'item_type' => $comp['item_type'] ?? '-',
+                        'uom' => $comp['uom'] ?? $comp['rm_uom'],
+                        'dosage_rate' => $dosage,
+                        'wastage_allowance_pct' => $wastage,
+                        'required_qty' => $required,
+                    ];
+                }
+
+                $data['calcHeader'] = [
+                    'bom_id' => (int) $bom['id'],
+                    'bom_code' => $bom['bom_code'],
+                    'fg_code' => $bom['fg_code'],
+                    'fg_name' => $bom['fg_name'],
+                    'fill_volume' => $fillVolume,
+                    'uom' => $uom,
+                    'batch_unit_divisor' => $divisor,
+                    'is_legacy_formula' => $isLegacy,
+                    'target_qty' => $targetQty,
+                ];
+                $data['calcRows'] = $rows;
+            }
+        }
+
+        $this->render('boms/calculator', $data);
     }
 
     public function whereUsed() {
@@ -926,7 +1009,7 @@ class RndController {
         $this->itemImportModel->syncItemAmount($itemId);
 
         AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd',
-            "Price added for {$item['item_code']}: â‚±" . number_format($price, 2) . " @ {$date}",
+            "Price added for {$item['item_code']}: â‚±" . formatNum($price) . " @ {$date}",
             null,
             ['supplier_id' => $supplierId, 'price' => $price, 'effective_date' => $date, 'remarks' => $remarks],
             'item_price', $priceId);
@@ -1176,6 +1259,183 @@ private function getDbErrorMessage(\PDOException $e, $indexName, $fieldLabel) {
             return "$fieldLabel already exists. Please try a new value.";
         }
         return "Database error: $errorMessage";
+    }
+
+    // ─── LMR Procedure Library (file explorer) ─────────────────────────────
+
+    public function lmrProcedures() {
+        $folderId = isset($_GET['folder_id']) && $_GET['folder_id'] !== '' ? (int) $_GET['folder_id'] : null;
+        $search = trim($_GET['search'] ?? '');
+
+        $folder = $folderId !== null ? $this->lmrModel->getFolder($folderId) : null;
+        if ($folderId !== null && !$folder) {
+            $_SESSION['error'] = 'Folder not found.';
+            header('Location: ?controller=rnd&action=lmrProcedures');
+            exit;
+        }
+
+        if ($search !== '') {
+            $folders = $this->lmrModel->searchFoldersIn($folderId, $search);
+            $documents = $this->lmrModel->searchDocumentsIn($folderId, $search);
+        } else {
+            $folders = $this->lmrModel->getFoldersIn($folderId);
+            $documents = $this->lmrModel->getDocumentsIn($folderId);
+        }
+
+        $this->render('lmr_procedures/index', [
+            'folder'    => $folder,
+            'folders'   => $folders,
+            'documents' => $documents,
+            'breadcrumbs' => $this->lmrModel->getBreadcrumbs($folderId),
+            'search'    => $search,
+            'page_title' => 'LMR Procedures',
+        ]);
+    }
+
+    public function lmrFolderCreate() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $parentId = ($_POST['parent_id'] ?? '') !== '' ? (int) $_POST['parent_id'] : null;
+        $name = trim($_POST['name'] ?? '');
+        $notes = trim($_POST['notes'] ?? '');
+        if ($name === '' || mb_strlen($name) > 150) {
+            $_SESSION['error'] = 'Folder name is required (max 150 characters).';
+        } elseif ($parentId !== null && !$this->lmrModel->getFolder($parentId)) {
+            $_SESSION['error'] = 'Target folder not found.';
+        } else {
+            $id = $this->lmrModel->createFolder($name, $notes, $parentId, $_SESSION['user_id']);
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'rnd', "Created LMR procedure folder: {$name}", null, ['name' => $name, 'parent_id' => $parentId], 'lmr_folder', $id);
+            $_SESSION['success'] = 'Folder "' . $name . '" created.';
+        }
+        $back = $parentId !== null ? '&folder_id=' . $parentId : '';
+        header('Location: ?controller=rnd&action=lmrProcedures' . $back);
+        exit;
+    }
+
+    public function lmrFolderRename() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $id = (int) ($_POST['folder_id'] ?? 0);
+        $folder = $this->lmrModel->getFolder($id);
+        $name = trim($_POST['name'] ?? '');
+        $notes = trim($_POST['notes'] ?? '');
+        if (!$folder) {
+            $_SESSION['error'] = 'Folder not found.';
+        } elseif ($name === '' || mb_strlen($name) > 150) {
+            $_SESSION['error'] = 'Folder name is required (max 150 characters).';
+        } else {
+            $this->lmrModel->renameFolder($id, $name, $notes);
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', "Renamed LMR procedure folder #{$id}", ['name' => $folder['name']], ['name' => $name], 'lmr_folder', $id);
+            $_SESSION['success'] = 'Folder renamed.';
+        }
+        $back = $folder['parent_id'] !== null ? '&folder_id=' . $folder['parent_id'] : '';
+        header('Location: ?controller=rnd&action=lmrProcedures' . $back);
+        exit;
+    }
+
+    public function lmrFolderDelete() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $id = (int) ($_POST['folder_id'] ?? 0);
+        $folder = $this->lmrModel->getFolder($id);
+        if (!$folder) {
+            $_SESSION['error'] = 'Folder not found.';
+        } else {
+            $this->lmrModel->deleteFolderRecursive($id);
+            AuditModel::log($_SESSION['user_id'], 'DELETE', 'rnd', 'Deleted LMR procedure folder: ' . $folder['name'], $folder, null, 'lmr_folder', $id);
+            $_SESSION['success'] = 'Folder "' . $folder['name'] . '" and all its contents were deleted.';
+        }
+        $back = $folder['parent_id'] !== null ? '&folder_id=' . $folder['parent_id'] : '';
+        header('Location: ?controller=rnd&action=lmrProcedures' . $back);
+        exit;
+    }
+
+    public function lmrUpload() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $folderId = (int) ($_POST['folder_id'] ?? 0);
+        $version = trim($_POST['version'] ?? '');
+        $notes = trim($_POST['notes'] ?? '');
+        $result = $this->lmrModel->upload($folderId, $_FILES['pdf_file'] ?? [], $version, $notes, $_SESSION['user_id']);
+        if ($result['ok']) {
+            AuditModel::log($_SESSION['user_id'], 'UPLOAD', 'rnd', 'Uploaded LMR procedure PDF into folder #' . $folderId, null, ['folder_id' => $folderId, 'doc_id' => $result['documentId']], 'lmr_document', $result['documentId']);
+            $_SESSION['success'] = $result['message'];
+        } else {
+            $_SESSION['error'] = $result['message'];
+        }
+        header('Location: ?controller=rnd&action=lmrProcedures&folder_id=' . $folderId);
+        exit;
+    }
+
+    public function lmrRename() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $id = (int) ($_POST['doc_id'] ?? 0);
+        $doc = $this->lmrModel->getDocument($id);
+        $name = trim($_POST['original_name'] ?? '');
+        if (!$doc) {
+            $_SESSION['error'] = 'File not found.';
+        } elseif ($name === '' || mb_strlen($name) > 255) {
+            $_SESSION['error'] = 'File name is required (max 255 characters).';
+        } else {
+            $this->lmrModel->renameDocument($id, $name, trim($_POST['version'] ?? ''), trim($_POST['notes'] ?? ''));
+            AuditModel::log($_SESSION['user_id'], 'UPDATE', 'rnd', "Renamed LMR procedure PDF #{$id}", ['original_name' => $doc['original_name']], ['original_name' => $name], 'lmr_document', $id);
+            $_SESSION['success'] = 'File details updated.';
+        }
+        header('Location: ?controller=rnd&action=lmrProcedures&folder_id=' . ($doc['folder_id'] ?? 0));
+        exit;
+    }
+
+    public function lmrDelete() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $id = (int) ($_POST['doc_id'] ?? 0);
+        $doc = $this->lmrModel->getDocument($id);
+        if (!$doc) {
+            $_SESSION['error'] = 'File not found.';
+        } else {
+            $this->lmrModel->deleteDocument($id);
+            AuditModel::log($_SESSION['user_id'], 'DELETE', 'rnd', 'Deleted LMR procedure PDF: ' . $doc['original_name'], $doc, null, 'lmr_document', $id);
+            $_SESSION['success'] = 'File "' . $doc['original_name'] . '" deleted.';
+        }
+        header('Location: ?controller=rnd&action=lmrProcedures&folder_id=' . ($doc['folder_id'] ?? 0));
+        exit;
+    }
+
+    public function lmrPublish() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { header('Location: ?controller=rnd&action=lmrProcedures'); exit; }
+        $id = (int) ($_POST['doc_id'] ?? 0);
+        $publish = isset($_POST['publish']) && $_POST['publish'] === '1';
+        $result = $this->lmrModel->setPublished($id, $publish);
+        if ($result['ok']) {
+            $doc = $result['doc'];
+            AuditModel::log($_SESSION['user_id'], $publish ? 'PUBLISH' : 'UNPUBLISH', 'rnd', ($publish ? 'Published' : 'Unpublished') . ' LMR procedure PDF: ' . $doc['original_name'], ['is_published' => $publish ? 0 : 1], ['is_published' => $publish ? 1 : 0], 'lmr_document', $id);
+            $_SESSION['success'] = $result['message'];
+        } else {
+            $_SESSION['error'] = $result['message'];
+        }
+        $folderId = $result['ok'] ? $result['doc']['folder_id'] : 0;
+        header('Location: ?controller=rnd&action=lmrProcedures&folder_id=' . $folderId);
+        exit;
+    }
+
+    public function lmrFile() {
+        $id = (int) ($_GET['doc_id'] ?? 0);
+        $mode = ($_GET['mode'] ?? 'download') === 'preview' ? 'inline' : 'attachment';
+        $doc = $this->lmrModel->getDocument($id);
+        if (!$doc) {
+            $_SESSION['error'] = 'File not found.';
+            header('Location: ?controller=rnd&action=lmrProcedures');
+            exit;
+        }
+        $path = BASE_PATH . $doc['stored_path'];
+        $real = realpath($path);
+        $base = realpath(BASE_PATH . LmrProcedureModel::UPLOAD_DIR);
+        if (!$real || !$base || strpos($real, $base) !== 0 || !is_file($real)) {
+            $_SESSION['error'] = 'The file is missing on disk.';
+            header('Location: ?controller=rnd&action=lmrProcedures&folder_id=' . $doc['folder_id']);
+            exit;
+        }
+        header('Content-Type: application/pdf');
+        header('Content-Disposition: ' . $mode . '; filename="' . rawurlencode($doc['original_name']) . '"');
+        header('Content-Length: ' . filesize($real));
+        header('Cache-Control: private, max-age=0, must-revalidate');
+        readfile($real);
+        exit;
     }
 
     private function render($view, $data = []) {

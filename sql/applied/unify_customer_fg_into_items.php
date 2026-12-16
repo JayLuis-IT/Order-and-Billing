@@ -89,6 +89,16 @@ if ($tableType === 'BASE TABLE') {
 // ── Step 3: Repair purchase_order_items pointing at collided items IDs ──────
 echo "3. Repairing purchase_order_items item references...\n";
 
+$colStmt = $pdo->prepare(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'purchase_order_items'
+       AND COLUMN_NAME = 'item_code'"
+);
+$colStmt->execute();
+$hasItemCode = (bool) $colStmt->fetchColumn();
+
+if ($hasItemCode) {
 $repaired = $pdo->exec("
     UPDATE purchase_order_items poi
     JOIN purchase_orders po ON po.po_id = poi.po_id
@@ -101,6 +111,9 @@ $repaired = $pdo->exec("
       AND poi.item_id != i.item_id
 ");
 echo "   Repaired $repaired row(s).\n";
+} else {
+    echo "   purchase_order_items has no item_code column. Skipping.\n";
+}
 
 // ── Step 4: Replace customer_finished_goods table with a view ───────────────
 echo "4. Replacing customer_finished_goods table with a view over items...\n";

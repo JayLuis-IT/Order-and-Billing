@@ -34,10 +34,8 @@
                     <th>Item</th>
                     <th>Lot Number</th>
                     <th>Job Order</th>
-                    <th class="text-end">Target Qty</th>
                     <th class="text-end">Total Produced</th>
                     <th class="text-end">Delivered</th>
-                    <th class="text-end">Available Balance</th>
                     <th class="text-center">Status</th>
                     <th class="text-center">Actions</th>
                 </tr>
@@ -49,12 +47,10 @@
                     <td><?= htmlspecialchars($lot['item_description'] ?? '-') ?></td>
                     <td><strong><?= htmlspecialchars($lot['lot_number'] ?? '-') ?></strong></td>
                     <td><?= !empty($lot['job_order']) ? htmlspecialchars($lot['job_order']) : '<span class="text-muted">-</span>' ?></td>
-                    <td class="text-end"><?= $lot['target_qty'] !== null ? number_format((float) $lot['target_qty'], 2) : '<span class="text-muted">-</span>' ?></td>
                     <td class="text-end"><?= formatQty($lot['total_produced']) ?></td>
                     <td class="text-end"><?= formatQty($lot['quantity_delivered'] ?? 0) ?></td>
-                    <td class="text-end fw-semibold"><?= formatQty($lot['available_balance'] ?? 0) ?></td>
                     <td class="text-center">
-                        <span class="badge bg-success lot-open-badge">Open</span>
+                        <span class="badge bg-success lot-open-badge <?= empty($lot['lot_closed']) ? '' : 'd-none' ?>">Open</span>
                         <span class="badge bg-danger lot-closed-badge <?= empty($lot['lot_closed']) ? 'd-none' : '' ?>">Closed<?= !empty($lot['manual_closed']) ? ' (manual)' : '' ?></span>
                     </td>
                     <td class="text-center">
@@ -67,7 +63,7 @@
                 </tr>
                 <?php endforeach; ?>
                 <?php if (empty($lots)): ?>
-                <tr><td colspan="10" class="text-center text-muted py-4">No LMR lots yet — production lots appear here only when linked to a Released LMR with a Job Order</td></tr>
+                <tr><td colspan="8" class="text-center text-muted py-4">No LMR lots yet — production lots appear here only when linked to a Released LMR with a Job Order</td></tr>
                 <?php endif; ?>
             </tbody>
         </table>
@@ -94,9 +90,11 @@ function toggleLotStatusRow(chk) {
                 var openBadge = row.querySelector('.lot-open-badge');
                 var closedBadge = row.querySelector('.lot-closed-badge');
                 if (chk.checked) {
+                    if (closedBadge) closedBadge.textContent = 'Closed (manual)';
                     if (openBadge) openBadge.classList.add('d-none');
                     if (closedBadge) closedBadge.classList.remove('d-none');
                 } else {
+                    if (closedBadge) closedBadge.textContent = 'Closed';
                     if (openBadge) openBadge.classList.remove('d-none');
                     if (closedBadge) closedBadge.classList.add('d-none');
                 }

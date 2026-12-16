@@ -77,13 +77,13 @@ class CatalogModel extends BaseModel {
         // Browse mode (empty query): the Purchasing PO code field shows the
         // first codes on focus so a user who doesn't know the code can pick.
         if ($query === '') {
-            $sql = "(SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.uom_conversion
+            $sql = "(SELECT i.item_id, i.item_code, i.item_description, i.item_type, i.customer_id, i.item_uom, i.uom_conversion
                     FROM items i
                     WHERE i.`remove` = 0 AND i.status = 1
                     ORDER BY i.item_code ASC
                     LIMIT 50)
                     UNION
-                    (SELECT item_id, item_code, item_description, item_uom, uom_conversion
+                    (SELECT item_id, item_code, item_description, item_type, customer_id, item_uom, uom_conversion
                     FROM customer_finished_goods
                     WHERE `remove` = 0 AND status = 1
                     ORDER BY item_code ASC
@@ -94,14 +94,14 @@ class CatalogModel extends BaseModel {
             $stmt->execute();
             return $stmt->fetchAll();
         }
-        $sql = "(SELECT i.item_id, i.item_code, i.item_description, i.item_uom, i.uom_conversion
+        $sql = "(SELECT i.item_id, i.item_code, i.item_description, i.item_type, i.customer_id, i.item_uom, i.uom_conversion
                 FROM items i
                 WHERE i.`remove` = 0 AND i.status = 1
                 AND (i.item_code LIKE :q1 OR i.item_description LIKE :q2)
                 ORDER BY i.item_code ASC
                 LIMIT 20)
                 UNION
-                (SELECT item_id, item_code, item_description, item_uom, uom_conversion
+                (SELECT item_id, item_code, item_description, item_type, customer_id, item_uom, uom_conversion
                 FROM customer_finished_goods
                 WHERE `remove` = 0 AND status = 1
                 AND (item_code LIKE :q3 OR item_description LIKE :q4)

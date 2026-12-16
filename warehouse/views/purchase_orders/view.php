@@ -15,7 +15,12 @@
             </div>
             <div class="col-md-4">
 <p class="mb-1"><strong>Status:</strong></p>
-<span class="badge bg-info"><?= $po['status'] ?? 'Active' ?></span>
+<?php
+    $poClosed = !empty($po['manually_closed']) || (!empty($po_items) && count(array_filter($po_items, function($it) {
+        return empty($it['manually_closed']) && !(intval($it['delivered_quantity'] ?? 0) >= intval($it['quantity'] ?? 0) && intval($it['quantity'] ?? 0) > 0);
+    })) === 0);
+?>
+<span class="badge <?= $poClosed ? 'bg-success' : 'bg-primary' ?>"><?= $poClosed ? 'Closed' : 'Open' ?></span>
             </div>
         </div>
         <h5 class="mb-3">Items</h5>
@@ -50,10 +55,15 @@
                         <?php
                             $ordered = intval($item['quantity'] ?? 0);
                             $delivered = intval($item['delivered_quantity'] ?? 0);
-                            $status = $delivered <= 0 ? 'Pending' : ($delivered >= $ordered ? 'Fully Delivered' : 'Partial (' . ($ordered - $delivered) . ' left)');
-                            $statusClass = $delivered >= $ordered ? 'bg-success' : ($delivered > 0 ? 'bg-warning text-dark' : 'bg-secondary');
+                            $itemClosed = !empty($po['manually_closed']) || !empty($item['manually_closed']) || ($delivered >= $ordered && $ordered > 0);
+                            $status = $itemClosed ? 'Closed' : 'Open';
+                            $statusClass = $itemClosed ? 'bg-success' : 'bg-primary';
+                            $progressTitle = 'Delivered ' . $delivered . ' of ' . $ordered . ' pcs';
+                            if (!$itemClosed && $delivered > 0) {
+                                $progressTitle .= ' — Partial (' . ($ordered - $delivered) . ' left)';
+                            }
                         ?>
-                        <td><span class="me-2"><?= $delivered ?>/<?= $ordered ?> pcs</span><span class="badge <?= $statusClass ?>"><?= $status ?></span></td>
+                        <td><span class="me-2" title="<?= htmlspecialchars($progressTitle) ?>"><?= $delivered ?>/<?= $ordered ?> pcs</span><span class="badge <?= $statusClass ?>"><?= $status ?></span></td>
                         <td>
                             <span class="text-muted">—</span>
                         </td>

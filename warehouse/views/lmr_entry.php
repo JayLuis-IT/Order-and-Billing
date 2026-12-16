@@ -154,8 +154,8 @@
                 <input type="text" name="lot_series" class="form-control" placeholder="Enter batch / lot series" value="<?= htmlspecialchars($lmr['lot_series'] ?? '') ?>">
             </div>
             <div class="col-md-4">
-                <label class="form-label fw-semibold">Lot Number</label>
-                <input type="text" name="lot_number" class="form-control" placeholder="Optional" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>">
+                <label class="form-label fw-semibold">Lot Number <span class="text-danger">*</span></label>
+                <input type="text" name="lot_number" class="form-control" placeholder="Enter lot number" value="<?= htmlspecialchars($lmr['lot_number'] ?? '') ?>" required>
             </div>
             <div class="col-md-4">
                 <label class="form-label fw-semibold">Date Started</label>
@@ -794,6 +794,13 @@ document.addEventListener('DOMContentLoaded', function () {
                 errors.push('Please select a Customer Code.');
                 customerSelectEl.classList.add('is-invalid');
                 if (!firstInvalid) firstInvalid = customerSelectEl;
+            }
+
+            var lotNumberEl = document.querySelector('input[name="lot_number"]');
+            if (!lotNumberEl.value.trim()) {
+                errors.push('Lot Number is required.');
+                lotNumberEl.classList.add('is-invalid');
+                if (!firstInvalid) firstInvalid = lotNumberEl;
             }
 
             var qtyOrderedEl = document.getElementById('headerQtyOrdered');

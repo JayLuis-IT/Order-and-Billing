@@ -7,6 +7,9 @@
     <link href="public/css/bootstrap.min.css" rel="stylesheet">
     <link href="public/css/bootstrap-icons.min.css" rel="stylesheet">
     <link href="public/css/style.css?v=<?= time() ?>" rel="stylesheet">
+    <link href="public/css/sweetalert2.min.css" rel="stylesheet">
+    <script src="public/js/sweetalert2.min.js"></script>
+    <script src="public/js/dialogs.js"></script>
 </head>
 <body class="login-page">
     <div class="login-card">
@@ -17,9 +20,8 @@
         </div>
         <div class="login-body">
             <?php if (isset($_SESSION['error'])): ?>
-                <div class="error-msg">
-                    <i class="bi bi-exclamation-circle me-1"></i><?= $_SESSION['error']; unset($_SESSION['error']); ?>
-                </div>
+                <script>Dlg.toast(<?= json_encode($_SESSION['error']) ?>, 'error');</script>
+                <?php unset($_SESSION['error']); ?>
             <?php endif; ?>
             <form method="POST">
                 <div class="mb-3">

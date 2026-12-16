@@ -66,4 +66,25 @@ class NotificationHelper {
         self::create('backload', 'Backload Recorded', 'DR ' . $drNumber . ' — ' . $poLabel . ' (' . $quantity . ' pcs returned).', 'warehouse', $url, $createdBy);
         self::create('backload', 'Backload Recorded', 'DR ' . $drNumber . ' — ' . $poLabel . ' (' . $quantity . ' pcs returned).', 'admin', '?controller=admin&action=viewBackloads', $createdBy);
     }
+
+    /**
+     * Ask R&D to set the Standard Batch Qty of a BOM. Fired when the MRP sheet
+     * is used in Standard-qty mode but the selected formulation has none.
+     * Deduped: only one unread request per BOM exists at a time.
+     */
+    public static function bomStandardQtyNeeded($bomCode, $fgLabel, $bomId, $createdBy) {
+        $title = 'BOM Standard Batch Qty Needed';
+        if (NotificationModel::hasUnreadWithTitle($title, 'rnd')) {
+            return false;
+        }
+        $url = '?controller=rnd&action=bomEdit&id=' . (int) $bomId;
+        return self::create(
+            'bom',
+            $title,
+            'BOM "' . $bomCode . '" (' . $fgLabel . ') has no Standard Batch Qty set, so the MRP Standard-qty option cannot calculate. Please set it in R&D → BOM Components.',
+            'rnd',
+            $url,
+            $createdBy
+        );
+    }
 }

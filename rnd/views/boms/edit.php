@@ -77,6 +77,11 @@ if (!function_exists('formatBomValue')) {
                             <input type="number" step="any" min="0.0001" name="batch_unit_divisor" class="form-control" value="<?= formatBomValue($bom['batch_unit_divisor'] ?? 1000) ?>" required>
                             <small class="text-muted">(Order Qty &times; Fill Volume) / UOM Divisor.</small>
                         </div>
+                        <div class="col-md-4">
+                            <label class="form-label">Standard Batch Qty *</label>
+                            <input type="number" step="any" min="0.0001" name="standard_batch_qty" class="form-control" value="<?= formatBomValue($bom['standard_batch_qty'] ?? 0) ?>" required>
+                            <small class="text-muted">Default production qty the MRP sheet can use as target.</small>
+                        </div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Created</label>

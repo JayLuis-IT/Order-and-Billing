@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -130,6 +130,11 @@
 </a>
 </li>
 <li class="nav-item">
+<a class="nav-link <?= in_array($currentAction, ['bomCalculator']) ? 'active' : '' ?>" href="?controller=rnd&action=bomCalculator">
+<i class="bi bi-calculator me-2"></i>BOM Calculator
+</a>
+</li>
+<li class="nav-item">
 <a class="nav-link <?= (($_GET['controller'] ?? '') === 'pr') ? 'active' : '' ?>" href="?controller=pr">
 <i class="bi bi-file-earmark-text me-2"></i>Purchase Request
 </a>
@@ -142,6 +147,11 @@
 <li class="nav-item">
 <a class="nav-link <?= in_array($currentAction, ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus']) ? 'active' : '' ?>" href="?controller=rnd&action=suppliers">
 <i class="bi bi-truck me-2"></i>Suppliers
+</a>
+</li>
+<li class="nav-item">
+<a class="nav-link <?= in_array($currentAction, ['lmrProcedures', 'lmrFolderCreate', 'lmrFolderRename', 'lmrFolderDelete', 'lmrUpload', 'lmrRename', 'lmrDelete', 'lmrFile']) ? 'active' : '' ?>" href="?controller=rnd&action=lmrProcedures">
+<i class="bi bi-folder2-open me-2"></i>LMR Procedure
 </a>
 </li>
 </ul>
@@ -170,10 +180,8 @@
                     </div>
                 <?php endif; ?>
                 <?php if (isset($_SESSION['error'])): ?>
-                    <div class="alert alert-danger alert-dismissible fade show">
-                        <i class="bi bi-exclamation-circle me-2"></i><?= $_SESSION['error']; unset($_SESSION['error']); ?>
-                        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-                    </div>
+                    <script>Dlg.toast(<?= json_encode($_SESSION['error']) ?>, 'error');</script>
+                    <?php unset($_SESSION['error']); ?>
                 <?php endif; ?>
                 <?= $content ?? '' ?>
             </main>

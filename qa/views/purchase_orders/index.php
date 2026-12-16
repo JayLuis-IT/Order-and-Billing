@@ -42,6 +42,7 @@
 <th class="sortable" data-sort="customer">Customer <i class="bi bi-chevron-expand"></i></th>
 <th>Item</th>
 <th>Delivery Progress</th>
+<th class="text-center">Status</th>
 <th>Type</th>
 <th class="text-center">Actions</th>
                 </tr>
@@ -74,8 +75,13 @@
             $qty = $item['quantity'] ?? 0;
             $itemDelivered = intval($item['delivered_quantity'] ?? 0);
             $itemPercent = $qty > 0 ? min(100, round(($itemDelivered / $qty) * 100)) : 0;
-            $statusLabel = $itemDelivered <= 0 ? 'Pending' : ($itemDelivered >= $qty ? 'Fully Delivered' : 'Partial (' . ($qty - $itemDelivered) . ' left)');
-            $statusClass = $itemDelivered >= $qty ? 'bg-success' : ($itemDelivered > 0 ? 'bg-warning text-dark' : 'bg-secondary');
+            $itemClosed = !empty($po['manually_closed']) || !empty($item['manually_closed']) || ($itemDelivered >= $qty && $qty > 0);
+            $statusLabel = $itemClosed ? 'Closed' : 'Open';
+            $statusClass = $itemClosed ? 'bg-success' : 'bg-primary';
+            $progressTitle = 'Delivered ' . $itemDelivered . ' of ' . $qty . ' pcs';
+            if (!$itemClosed && $itemDelivered > 0) {
+                $progressTitle .= ' — Partial (' . ($qty - $itemDelivered) . ' left)';
+            }
             $poiId = $item['poi_id'];
             $consumedTotal = 0;
             $consumedBy = [];
@@ -89,16 +95,23 @@
         ?>
             <?= $idx > 0 ? '<hr class="my-1 border-secondary">' : '' ?>
                 <div class="d-flex align-items-center gap-2" style="min-height: 20px;">
-                <div class="progress flex-grow-1 me-2" style="height: 12px; width: 50px;">
-                        <div class="progress-bar <?= $itemDelivered >= $qty ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $itemPercent ?>%"></div>
+                <div class="progress flex-shrink-0" style="height: 10px; width: 130px;" title="<?= htmlspecialchars($progressTitle) ?>">
+                        <div class="progress-bar <?= $itemClosed ? 'bg-success' : 'bg-warning' ?>" style="width: <?= $itemPercent ?>%"></div>
                 </div>
-                    <small class="text-muted text-nowrap"><?= $itemDelivered ?>/<?= $qty ?> pcs</small>
-                    <span class="badge <?= $statusClass ?> text-nowrap"><?= $statusLabel ?></span>
+                    <small class="text-muted text-nowrap text-end flex-grow-1"><?= number_format($itemDelivered) ?>/<?= number_format($qty) ?> pcs</small>
             </div>
         <?php endforeach; ?>
     <?php else: ?>
         <small class="text-muted">-</small>
     <?php endif; ?>
+</td>
+<td class="text-center">
+    <?php
+        $poClosed = !empty($po['manually_closed']) || (!empty($items) && count(array_filter($items, function($it) {
+            return empty($it['manually_closed']) && !(intval($it['delivered_quantity'] ?? 0) >= intval($it['quantity'] ?? 0) && intval($it['quantity'] ?? 0) > 0);
+        })) === 0);
+    ?>
+    <span class="badge <?= $poClosed ? 'bg-success' : 'bg-primary' ?> text-nowrap"><?= $poClosed ? 'Closed' : 'Open' ?></span>
 </td>
 <td>
     <span class="badge bg-secondary">Normal</span>
@@ -179,6 +192,7 @@
                                 <th>UOM</th>
                                 <th>Quantity</th>
                                 <th>Progress</th>
+                                <th class="text-end">Remaining</th>
                             </tr>
                         </thead>
                         <tbody id="viewPOItems">
@@ -289,6 +303,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             var itemPercent = qty > 0 ? Math.min(100, Math.round((itemDelivered / qty) * 100)) : 0;
                             var barClass = itemPercent >= 100 ? 'bg-success' : 'bg-warning';
                             var barWidth = Math.min(itemPercent, 100);
+                            var remaining = Math.max(0, qty - itemDelivered);
                             tbody.innerHTML += '<tr>' +
                                 '<td>' + (item.item_code || '-') + '</td>' +
                                 '<td>' + (item.item_description || '-') + '</td>' +
@@ -302,10 +317,11 @@ document.addEventListener('DOMContentLoaded', function() {
                                         '<small class="text-muted">' + itemDelivered + '/' + qty + ' pcs</small>' +
                                     '</div>' +
                                 '</td>' +
+                                '<td class="text-end">' + remaining.toLocaleString() + ' pcs</td>' +
                                 '</tr>';
                         });
                     } else {
-                        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">No items found</td></tr>';
+                        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">No items found</td></tr>';
                     }
 
                     var lotSelect = document.getElementById('lotTrackerItem');

@@ -136,6 +136,7 @@ class ProductionController {
                 $preparedByName = trim($_POST['prepared_by_name'] ?? '') ?: null;
                 $checkedByName = trim($_POST['checked_by_name'] ?? '') ?: null;
                 $receivedByName = trim($_POST['received_by_name'] ?? '') ?: null;
+                $savedLotGroups = [];
                 if (!is_array($shifts)) $shifts = [$shifts];
                 if (!is_array($rejectStatuses)) $rejectStatuses = [$rejectStatuses];
                 if (!is_array($stsRemarks)) $stsRemarks = [$stsRemarks];
@@ -569,6 +570,7 @@ class ProductionController {
                     if (!empty($validLot['closed'])) {
                         throw new \RuntimeException('Row ' . ($i + 1) . ': Lot "' . $lotNumber . '" is Closed — ' . $validLot['produced_qty'] . ' / ' . $validLot['target_qty'] . ' produced for ' . $item['item_code'] . '. Closed lots cannot receive further input.');
                     }
+
 
                     $pcsVal = intval($pcsPerCases[$i] ?? 0);
                     if ($pcsVal <= 0) {
