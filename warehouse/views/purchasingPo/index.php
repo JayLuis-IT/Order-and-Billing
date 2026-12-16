@@ -23,6 +23,8 @@
                 <option value="">Any status (per tab)</option>
                 <option value="all" <?= ($filters['status'] ?? '') === 'all' ? 'selected' : '' ?>>All Statuses</option>
                 <option value="requested" <?= ($filters['status'] ?? '') === 'requested' ? 'selected' : '' ?>>Requested</option>
+                <option value="pending_supplier_approval" <?= ($filters['status'] ?? '') === 'pending_supplier_approval' ? 'selected' : '' ?>>Pending Supplier Approval</option>
+                <option value="supplier_approved" <?= ($filters['status'] ?? '') === 'supplier_approved' ? 'selected' : '' ?>>Supplier Approved (create PO)</option>
                 <option value="pending_whse_approval" <?= ($filters['status'] ?? '') === 'pending_whse_approval' ? 'selected' : '' ?>>Pending WHSE Approval</option>
                 <option value="pending_admin_approval" <?= ($filters['status'] ?? '') === 'pending_admin_approval' ? 'selected' : '' ?>>Pending Admin Approval (PO Draft)</option>
                 <option value="pending" <?= ($filters['status'] ?? '') === 'pending' ? 'selected' : '' ?>>Pending</option>
@@ -130,6 +132,10 @@
                     <td>
                         <?php if ($o['status'] === 'requested'): ?>
                             <span class="badge bg-info text-dark">Requested</span>
+                        <?php elseif ($o['status'] === 'pending_supplier_approval'): ?>
+                            <span class="badge bg-warning text-dark">Pending Supplier Approval</span>
+                        <?php elseif ($o['status'] === 'supplier_approved'): ?>
+                            <span class="badge bg-success">Supplier Approved — create PO</span>
                         <?php elseif ($o['status'] === 'pending_whse_approval'): ?>
                             <span class="badge bg-warning text-dark">Pending WHSE Approval</span>
                         <?php elseif ($o['status'] === 'pending_sysadmin_approval'): ?>
@@ -327,7 +333,8 @@
                 <div class="modal-body">
                     <div class="alert alert-info py-2 small">
                         Add one or more lines — the same item may appear under different suppliers.
-                        The whole PO is saved together and routed to WHSE Admin approval.
+                        Lines are saved as ONE PO PER SUPPLIER (each with its own PO number and approval),
+                        routed to WHSE Admin approval.
                     </div>
                     <div class="row mb-3">
                         <div class="col-md-4">
@@ -875,7 +882,6 @@ function openBatchProcessModal() {
                     <thead>
                         <tr class="small text-muted">
                             <th>#</th>
-                            <th>Item Code</th>
                             <th>Description</th>
                             <th class="text-end">Qty</th>
                             <th>UOM</th>
@@ -917,10 +923,53 @@ function openBatchProcessModal() {
                 </div>
                 <div class="modal-body">
                     <div class="alert alert-info py-2 small">
-                        Every requested line of this source is saved together as PO drafts and routed to WHSE Admin approval, then System Admin approval.
+                        Assign a supplier to every requested line — the source then goes to the <strong>System Admin for supplier approval</strong> (with remarks).
+                        Once approved, Procurement creates the PO from this MRP #.
+                        A line can be <strong>split across suppliers</strong> (the <i class="bi bi-plus-square"></i> button) — each supplier becomes its own PO with its own PO number.
                     </div>
                     <input type="hidden" name="mrp_run_id" id="mrpGroupProcRunId" value="">
                     <input type="hidden" name="lines" id="mrpGroupProcLines" value="[]">
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead>
+                                <tr class="small text-muted">
+                                    <th>Item</th>
+                                    <th style="width:22%">Supplier <span class="text-danger">*</span></th>
+                                    <th style="width:14%">Qty <span class="text-danger">*</span></th>
+                                    <th style="width:8%">UOM</th>
+                                    <th style="width:11%">Price</th>
+                                    <th style="width:14%">Unit Cost</th>
+                                    <th style="width:80px"></th>
+                                </tr>
+                            </thead>
+                            <tbody id="mrpGroupProcBody"></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary"><i class="bi bi-send me-1"></i>Assign Supplier(s) &amp; Submit</button>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- MRP Source group: Create PO modal — supplier-approved lines become Active POs -->
+<div class="modal fade" id="mrpGroupCreatePoModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <form method="POST" action="?controller=warehouse&action=createMrpGroupPo" id="mrpGroupCreatePoForm">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-cart-check me-2"></i>Create PO — <span id="mrpGroupCreateRef" class="text-danger"></span></h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-info py-2 small">
+                        Every <strong>supplier-approved</strong> line below becomes an Active PO — one PO per supplier, each with its own PO number.
+                        No further approval is needed (the System Admin already approved the supplier).
+                    </div>
+                    <input type="hidden" name="mrp_run_id" id="mrpGroupCreateRunId" value="">
                     <div class="row mb-3">
                         <div class="col-md-4">
                             <label class="form-label fw-bold">Order Date</label>
@@ -932,27 +981,27 @@ function openBatchProcessModal() {
                         </div>
                         <div class="col-md-4">
                             <label class="form-label fw-bold">PO REF (whole source)</label>
-                            <input type="text" name="po_ref" class="form-control" placeholder="e.g. PO-2026-001">
+                            <input type="text" name="po_ref" class="form-control" placeholder="e.g. PO-2026-001" maxlength="50">
                         </div>
                     </div>
                     <div class="table-responsive">
-                        <table class="table table-sm align-middle mb-0">
-                            <thead>
+                        <table class="table table-sm table-bordered align-middle mb-0">
+                            <thead class="table-light">
                                 <tr class="small text-muted">
                                     <th>Item</th>
-                                    <th style="width:22%">Supplier <span class="text-danger">*</span></th>
-                                    <th style="width:14%">Qty <span class="text-danger">*</span></th>
-                                    <th style="width:8%">UOM</th>
-                                    <th style="width:14%">Unit Cost</th>
+                                    <th>Supplier</th>
+                                    <th class="text-end">Qty</th>
+                                    <th>UOM</th>
+                                    <th class="text-end">Unit Cost</th>
                                 </tr>
                             </thead>
-                            <tbody id="mrpGroupProcBody"></tbody>
+                            <tbody id="mrpGroupCreateBody"></tbody>
                         </table>
                     </div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                    <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Process All Lines</button>
+                    <button type="submit" class="btn btn-success"><i class="bi bi-check-lg me-1"></i>Create PO</button>
                 </div>
             </div>
         </form>
@@ -970,9 +1019,11 @@ foreach (($mrpRunLines ?? []) as $runId => $runLines) {
     if (!count($runLines)) continue;
     $mrpRef = '';
     $requestedCount = 0;
+    $supplierApprovedCount = 0;
     foreach ($runLines as $l) {
         if (!empty($l['mrp_ref'])) $mrpRef = trim($l['mrp_ref']);
         if (($l['status'] ?? '') === 'requested') $requestedCount++;
+        if (($l['status'] ?? '') === 'supplier_approved') $supplierApprovedCount++;
     }
     if ($mrpRef === '') $mrpRef = 'MRP run #' . (int) $runId;
     $key = $mrpRef; // must match table_enhancer's groupKeyOf() extraction
@@ -981,7 +1032,11 @@ foreach (($mrpRunLines ?? []) as $runId => $runLines) {
         . '" title="View all items in this source"><i class="bi bi-eye"></i> View</button>';
     if (empty($isReadOnly) && $requestedCount > 0) {
         $btns .= ' <button type="button" class="btn btn-sm btn-outline-primary mrp-group-process-btn" data-run="' . (int) $runId
-            . '" title="Process every requested line of this source"><i class="bi bi-gear"></i> Process (' . $requestedCount . ')</button>';
+            . '" title="Assign a supplier to every requested line"><i class="bi bi-gear"></i> Process (' . $requestedCount . ')</button>';
+    }
+    if (empty($isReadOnly) && $supplierApprovedCount > 0) {
+        $btns .= ' <button type="button" class="btn btn-sm btn-success mrp-group-createpo-btn" data-run="' . (int) $runId
+            . '" title="Create the PO from the System-Admin-approved supplier lines"><i class="bi bi-cart-check"></i> Create PO (' . $supplierApprovedCount . ')</button>';
     }
     if ($firstLineId > 0) {
         $btns .= ' <a href="?controller=warehouse&action=printPurchasingPo&id=' . $firstLineId
@@ -992,9 +1047,13 @@ foreach (($mrpRunLines ?? []) as $runId => $runLines) {
         'run_id' => (int) $runId,
         'mrp_ref' => $mrpRef,
         'requested' => $requestedCount,
-        'lines' => array_map(function ($l) {
+        'supplier_approved' => $supplierApprovedCount,
+        'lines' => array_map(function ($l) use ($itemSupplierPrices) {
+            $iid = (int) ($l['item_id'] ?? 0);
             return [
                 'id' => (int) $l['supplier_order_id'],
+                'item_id' => $iid,
+                'group_id' => (int) ($l['po_group_id'] ?? 0),
                 'code' => $l['item_code'] ?? '',
                 'desc' => $l['item_description'] ?? '',
                 'qty' => (float) $l['quantity'],
@@ -1003,6 +1062,8 @@ foreach (($mrpRunLines ?? []) as $runId => $runLines) {
                 'cost' => (float) $l['unit_cost'],
                 'expected' => $l['expected_date'] ?? '',
                 'status' => $l['status'] ?? '',
+                // supplier_name => latest item_supplier_prices row (Unit Cost autofill)
+                'prices' => $itemSupplierPrices[$iid] ?? [],
             ];
         }, $runLines),
     ];
@@ -1027,6 +1088,8 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
 (function() {
     var STATUS_LABELS = {
         'requested': 'Requested',
+        'pending_supplier_approval': 'Pending Supplier Approval',
+        'supplier_approved': 'Supplier Approved',
         'pending_whse_approval': 'Pending WHSE Approval',
         'pending_sysadmin_approval': 'Pending SysAdmin Approval',
         'pending_qc_approval': 'Pending QC Approval',
@@ -1092,7 +1155,6 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
                         : '<td class="text-muted">-</td>';
                 }
                 tr.innerHTML = '<td>' + (i + 1) + '</td>' +
-                    '<td><code>' + esc(l.code) + '</code></td>' +
                     '<td>' + esc(l.desc) + '</td>' +
                     '<td class="text-end">' + l.qty + '</td>' +
                     '<td>' + esc(l.uom) + '</td>' +
@@ -1104,11 +1166,20 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
                 body.appendChild(tr);
             });
             // Approve/Reject live in this modal (WHSE PO gate): shown only when
-            // the source still has lines awaiting WHSE approval AND the viewer
-            // is a WHSE approver — otherwise the modal is view-only.
-            var pendingWhse = g.lines.filter(function(l) { return l.status === 'pending_whse_approval'; });
+            // the source still has GROUPED lines awaiting WHSE approval AND the
+            // viewer is a WHSE approver — otherwise the modal is view-only.
+            // One PO group per supplier: the decision carries EVERY pending
+            // line id so "Approve All" forwards all of the source's groups
+            // (born MRP requisitions — po_group_id 0 — use the run gate).
+            var pendingWhse = g.lines.filter(function(l) {
+                return l.status === 'pending_whse_approval' && l.group_id;
+            });
             mrpGroupDecision = (pendingWhse.length && window.WH_PO_CAN_DECIDE)
-                ? { id: pendingWhse[0].id }
+                ? {
+                    ids: pendingWhse.map(function(l) { return l.id; }),
+                    groups: pendingWhse.map(function(l) { return l.group_id; })
+                        .filter(function(v, i, a) { return a.indexOf(v) === i; }).length
+                }
                 : null;
             document.getElementById('mrpGroupDecisionActions').classList.toggle('d-none', !mrpGroupDecision);
             new bootstrap.Modal(document.getElementById('mrpGroupViewModal')).show();
@@ -1123,20 +1194,33 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
             var pbody = document.getElementById('mrpGroupProcBody');
             pbody.innerHTML = '';
             gp.lines.filter(function(l) { return l.status === 'requested'; }).forEach(function(l) {
-                var tr = document.createElement('tr');
-                tr.className = 'mrp-proc-row';
-                tr.innerHTML =
-                    '<td>' +
-                        '<input type="hidden" class="mrp-proc-id" value="' + l.id + '">' +
-                        '<code>' + esc(l.code) + '</code> ' + esc(l.desc) +
-                    '</td>' +
-                    '<td><select class="form-select form-select-sm supplier-select mrp-proc-supplier" required>' + window.MRP_PROC_SUPPLIER_OPTIONS + '</select></td>' +
-                    '<td><input type="number" class="form-control form-control-sm mrp-proc-qty" min="0.01" step="0.0001" value="' + l.qty + '" required></td>' +
-                    '<td class="text-nowrap">' + esc(l.uom || '-') + '</td>' +
-                    '<td><input type="number" class="form-control form-control-sm mrp-proc-cost" min="0" step="0.01" value="' + Number(l.cost).toFixed(2) + '"></td>';
-                pbody.appendChild(tr);
+                pbody.appendChild(makeProcRow(l));
+                refreshProcRowActions(l.id);
             });
             new bootstrap.Modal(document.getElementById('mrpGroupProcessModal')).show();
+            return;
+        }
+        var cp = e.target.closest('.mrp-group-createpo-btn');
+        if (cp) {
+            var gc = groupByRun(parseInt(cp.dataset.run, 10));
+            if (!gc) return;
+            var approved = gc.lines.filter(function(l) { return l.status === 'supplier_approved'; });
+            if (!approved.length) {
+                Dlg.alert('No supplier-approved lines on this MRP source yet — the System Admin must approve the supplier(s) first.');
+                return;
+            }
+            document.getElementById('mrpGroupCreateRef').textContent = gc.mrp_ref;
+            document.getElementById('mrpGroupCreateRunId').value = gc.run_id;
+            document.getElementById('mrpGroupCreateBody').innerHTML = approved.map(function(l) {
+                return '<tr>' +
+                    '<td>' + esc(l.desc) + '</td>' +
+                    '<td>' + esc(l.supplier) + '</td>' +
+                    '<td class="text-end">' + Number(l.qty) + '</td>' +
+                    '<td>' + esc(l.uom || '-') + '</td>' +
+                    '<td class="text-end">' + Number(l.cost).toFixed(2) + '</td>' +
+                    '</tr>';
+            }).join('');
+            new bootstrap.Modal(document.getElementById('mrpGroupCreatePoModal')).show();
             return;
         }
     });
@@ -1147,11 +1231,11 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
     // prompts and POSTs approveManualPo / rejectManualPo for the whole group.
     document.getElementById('mrpGroupApproveBtn').addEventListener('click', function() {
         if (!mrpGroupDecision) return;
-        submitManualPoDecision(mrpGroupDecision.id, true);
+        submitManualPoDecision(mrpGroupDecision.ids.join(','), true);
     });
     document.getElementById('mrpGroupRejectBtn').addEventListener('click', function() {
         if (!mrpGroupDecision) return;
-        submitManualPoDecision(mrpGroupDecision.id, false);
+        submitManualPoDecision(mrpGroupDecision.ids.join(','), false);
     });
 
     // Stacked-modal safety: fully close the group View modal before the shared
@@ -1187,7 +1271,142 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
         }
     }, true);
 
+    // ── Process modal: split rows (one requested line → several suppliers) ──
+    var procLinePrices = {};   // supplier_order_id => {supplier_name: price}
+    function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+
+    // Latest price of the row's SELECTED supplier for its item (null = none).
+    function rowSupplierPrice(tr) {
+        var sel = tr.querySelector('.mrp-proc-supplier');
+        if (!sel || !sel.value) return null;
+        var prices = procLinePrices[parseInt(tr.dataset.line, 10)] || {};
+        var p = prices[sel.value];
+        return (p !== undefined && p !== null && p !== '') ? Number(p) : null;
+    }
+
+    // Unit Cost = price × qty (the field shows the line total).
+    function fillProcUnitCost(tr) {
+        var price = rowSupplierPrice(tr);
+        if (price === null) return;
+        var qty = parseFloat(tr.querySelector('.mrp-proc-qty').value) || 0;
+        if (qty <= 0) return;
+        tr.querySelector('.mrp-proc-cost').value = round2(price * qty).toFixed(2);
+    }
+    function makeProcRow(l) {
+        procLinePrices[l.id] = l.prices || {};
+        var tr = document.createElement('tr');
+        tr.className = 'mrp-proc-row';
+        tr.dataset.line = l.id;
+        tr.dataset.req = l.qty;
+        tr.dataset.code = l.code || '';
+        tr.innerHTML =
+            '<td>' +
+                '<input type="hidden" class="mrp-proc-id" value="' + l.id + '">' +
+                esc(l.desc) +
+            '</td>' +
+            '<td><select class="form-select form-select-sm supplier-select mrp-proc-supplier" required>' + window.MRP_PROC_SUPPLIER_OPTIONS + '</select></td>' +
+            '<td><input type="number" class="form-control form-control-sm mrp-proc-qty" min="0.01" step="0.0001" value="' + l.qty + '" required>' +
+                '<small class="d-block mrp-proc-total text-muted"></small></td>' +
+            '<td class="text-nowrap">' + esc(l.uom || '-') + '</td>' +
+            '<td class="text-center"><span class="mrp-proc-price text-muted">&mdash;</span></td>' +
+            '<td><input type="number" class="form-control form-control-sm mrp-proc-cost" min="0" step="0.01" value="' + Number(l.cost).toFixed(2) + '"></td>' +
+            '<td class="text-nowrap"></td>';
+        return tr;
+    }
+
+    // Split / remove buttons depend on how many rows the line currently has.
+    function refreshProcRowActions(lineId) {
+        var rows = document.querySelectorAll('#mrpGroupProcBody .mrp-proc-row[data-line="' + lineId + '"]');
+        rows.forEach(function(r) {
+            r.lastElementChild.innerHTML =
+                '<button type="button" class="btn btn-sm btn-outline-secondary mrp-proc-split me-1"' +
+                ' title="Split this line across another supplier"><i class="bi bi-plus-square"></i></button>' +
+                (rows.length > 1
+                    ? '<button type="button" class="btn btn-sm btn-outline-danger mrp-proc-unsplit" title="Remove this split row"><i class="bi bi-x-lg"></i></button>'
+                    : '');
+        });
+        refreshProcTotals(lineId);
+    }
+
+    // Line total vs the MRP requested qty: at-or-above is fine (over-ordering
+    // allowed), BELOW turns the hint red — the submit gate blocks it too.
+    function refreshProcTotals(lineId) {
+        var rows = document.querySelectorAll('#mrpGroupProcBody .mrp-proc-row[data-line="' + lineId + '"]');
+        if (!rows.length) return;
+        var sum = 0;
+        var req = parseFloat(rows[0].dataset.req) || 0;
+        rows.forEach(function(r) {
+            sum += parseFloat(r.querySelector('.mrp-proc-qty').value) || 0;
+        });
+        sum = Math.round(sum * 1000) / 1000;
+        var below = sum < req - 1e-6;
+        rows.forEach(function(r) {
+            var el = r.querySelector('.mrp-proc-total');
+            el.textContent = sum + ' / ' + req + ' requested';
+            el.classList.toggle('text-danger', below);
+            el.classList.toggle('text-muted', !below);
+        });
+    }
+
+    var procBody = document.getElementById('mrpGroupProcBody');
+    procBody.addEventListener('click', function(e) {
+        var s = e.target.closest('.mrp-proc-split');
+        if (s) {
+            var tr = s.closest('.mrp-proc-row');
+            var clone = tr.cloneNode(true);
+            clone.querySelector('.mrp-proc-supplier').value = '';
+            clone.querySelector('.mrp-proc-qty').value = '';
+            clone.querySelector('.mrp-proc-cost').value = '0.00';
+            var clonePrice = clone.querySelector('.mrp-proc-price');
+            if (clonePrice) { clonePrice.textContent = '\u2014'; clonePrice.classList.add('text-muted'); }
+            tr.parentNode.insertBefore(clone, tr.nextSibling);
+            refreshProcRowActions(tr.dataset.line);
+            clone.querySelector('.mrp-proc-supplier').focus();
+            return;
+        }
+        var u = e.target.closest('.mrp-proc-unsplit');
+        if (u) {
+            var row = u.closest('.mrp-proc-row');
+            var lid = row.dataset.line;
+            row.remove();
+            refreshProcRowActions(lid);
+        }
+    });
+    procBody.addEventListener('input', function(e) {
+        if (e.target.classList.contains('mrp-proc-qty')) {
+            var tr = e.target.closest('.mrp-proc-row');
+            refreshProcTotals(tr.dataset.line);
+            fillProcUnitCost(tr);   // Unit Cost follows price × qty
+        }
+    });
+    // Supplier picked → show that supplier's latest price for the item in the
+    // Price column and fill Unit Cost with price × qty (no recorded price →
+    // Price back to a dash, Cost keeps its current value).
+    procBody.addEventListener('change', function(e) {
+        var sel = e.target.closest('.mrp-proc-supplier');
+        if (!sel) return;
+        var tr = sel.closest('.mrp-proc-row');
+        if (!tr) return;
+        var priceEl = tr.querySelector('.mrp-proc-price');
+        if (priceEl) {
+            priceEl.textContent = '\u2014';
+            priceEl.classList.add('text-muted');
+            priceEl.classList.remove('fw-semibold');
+        }
+        var price = rowSupplierPrice(tr);
+        if (price !== null) {
+            if (priceEl) {
+                priceEl.textContent = price.toFixed(2);
+                priceEl.classList.remove('text-muted');
+                priceEl.classList.add('fw-semibold');
+            }
+            fillProcUnitCost(tr);
+        }
+    });
+
     // Serialize process lines to JSON; validate every line first.
+    // Duplicate supplier_order_id entries are intentional — they are the
+    // split rows of one requested line (each needs supplier + qty > 0).
     document.getElementById('mrpGroupProcessForm').addEventListener('submit', function(e) {
         var rows = document.querySelectorAll('#mrpGroupProcBody .mrp-proc-row');
         var lines = [];
@@ -1205,17 +1424,55 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
                 if (!firstBad) firstBad = row;
                 return;
             }
+            // The field displays the line total (price × qty); the stored
+            // column stays PER-UNIT so prints (qty × unit_cost) stay correct.
+            var q = parseFloat(qty.value) || 0;
+            var shown = parseFloat(cost.value) || 0;
+            var price = rowSupplierPrice(row);
+            var unitCost;
+            if (price !== null && Math.abs(shown - round2(price * q)) < 0.005) {
+                unitCost = price;                      // untouched autofill → exact price
+            } else {
+                unitCost = q > 0 ? round2(shown / q) : 0;  // manual edit → derive per-unit
+            }
             lines.push({
                 supplier_order_id: parseInt(id.value, 10),
                 supplier_name: supplier.value,
-                quantity: parseFloat(qty.value),
-                unit_cost: parseFloat(cost.value) || 0
+                quantity: q,
+                unit_cost: unitCost
             });
         });
         if (firstBad || lines.length === 0) {
             e.preventDefault();
             e.stopPropagation();
             Dlg.alert('Every line needs a supplier and a quantity greater than zero.');
+            return;
+        }
+        // Line totals must reach the MRP requested qty — over-ordering is
+        // allowed, under-ordering is not (split rows count together).
+        var byLine = {};
+        rows.forEach(function(row) {
+            var lid = row.dataset.line;
+            if (!byLine[lid]) {
+                byLine[lid] = {
+                    sum: 0,
+                    req: parseFloat(row.dataset.req) || 0,
+                    label: row.dataset.code || ('line ' + lid)
+                };
+            }
+            byLine[lid].sum += parseFloat(row.querySelector('.mrp-proc-qty').value) || 0;
+        });
+        var under = null;
+        Object.keys(byLine).forEach(function(lid) {
+            if (under) return;
+            var g = byLine[lid];
+            if (g.sum < g.req - 1e-6) under = g;
+        });
+        if (under) {
+            e.preventDefault();
+            e.stopPropagation();
+            Dlg.alert(under.label + ': total ' + (Math.round(under.sum * 1000) / 1000)
+                + ' is below the requested ' + under.req + ' — you may order more, never less.');
             return;
         }
         document.getElementById('mrpGroupProcLines').value = JSON.stringify(lines);
@@ -1232,21 +1489,29 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
 <script>
 // PO group: approve/reject acts on EVERY line of the group.
 // (MRP run decisions live on the MRP Approval page — not here.)
+// A single id = one group (list row buttons); a CSV = every pending line of
+// an MRP source (View modal "Approve All"/"Reject") — the server resolves
+// and decides each distinct supplier group.
 function submitManualPoDecision(id, approve) {
     var form = document.getElementById('mrpApprovalForm');
-    // Copy the target line id into the hidden form — without this the POST
+    // Copy the target line id(s) into the hidden form — without this the POST
     // went out with an empty supplier_order_id and the server rejected it
     // with "Invalid PO."
     document.getElementById('mrpApprovalId').value = id;
+    var multi = String(id).indexOf(',') !== -1;
     if (approve) {
-        Dlg.confirm('Approve this PO group (every line) and forward it to System Admin approval?').then(function(ok) {
+        Dlg.confirm(multi
+            ? 'Approve ALL ' + String(id).split(',').length + ' pending PO line(s) of this source (each supplier group becomes its own PO) and forward them to System Admin approval?'
+            : 'Approve this PO group (every line) and forward it to System Admin approval?').then(function(ok) {
             if (!ok) return;
             form.action = '?controller=warehouse&action=approveManualPo';
             form.submit();
         });
         return;
     }
-    Dlg.prompt('Reason for rejecting this PO group (required):', { requiredMessage: 'A rejection reason is required.' }).then(function(reason) {
+    Dlg.prompt(multi
+        ? 'Reason for rejecting ALL pending PO line(s) of this source (required):'
+        : 'Reason for rejecting this PO group (required):', { requiredMessage: 'A rejection reason is required.' }).then(function(reason) {
         if (reason === null || reason === '') return;
         document.getElementById('mrpRejectReason').value = reason;
         form.action = '?controller=warehouse&action=rejectManualPo';

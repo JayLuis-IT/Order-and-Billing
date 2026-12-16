@@ -2,15 +2,18 @@
 /**
  * Create PO modal (Purchased Order — Procurement queue) — modeled on the
  * legacy Cianan Purchase Order form (Image 2), now SOURCE-FIRST:
- *   1. pick a Source Type — PRF (submitted/approved PRFs with an approved
- *      supplier) or MRP (System-Admin-approved runs)
+ *   1. pick a Source Type — PRF (submitted/approved PRFs with approved
+ *      supplier(s)) or MRP (System-Admin-approved runs)
  *   2. pick the Source → its requested items list (readonly, checkboxes)
- *   3. checked items become READONLY PO lines with everything fetched
- *      (supplier, particulars, code, qty, UOM, unit price; price editable
- *      only when the source has none)
+ *   3. checked items become PO lines:
+ *        PRF → per line a supplier <select> limited to the System-Admin-
+ *              approved suppliers + an EDITABLE qty; "+ Split" adds another
+ *              row for the same item so the qty can be divided across
+ *              approved suppliers (splits must total the requested qty).
+ *        MRP → readonly lines taking the manual header supplier.
  * POSTs into the existing Purchasing PO backend
- * (?controller=warehouse&action=createPurchasingPo) — same lines JSON shape,
- * group lands pending WHSE Admin approval.
+ * (?controller=warehouse&action=createPurchasingPo) — same lines JSON shape
+ * (one entry per split row), group lands pending WHSE Admin approval.
  */
 $supRows = $suppliers ?? [];
 ?>
@@ -128,27 +131,28 @@ $supRows = $suppliers ?? [];
                         <table class="table table-sm table-bordered align-middle mb-0">
                             <thead class="table-light">
                                 <tr>
-                                    <th style="min-width:160px">Supplier</th>
+                                    <th style="min-width:190px">Supplier</th>
                                     <th style="min-width:220px">Particulars</th>
                                     <th style="min-width:120px">Item Code</th>
-                                    <th style="width:90px">Qty</th>
+                                    <th style="width:100px">Qty</th>
                                     <th style="width:70px">UOM</th>
                                     <th style="width:130px">Unit Price</th>
                                     <th style="width:120px">Amount</th>
+                                    <th style="width:110px"></th>
                                 </tr>
                             </thead>
                             <tbody id="cpItemsBody">
-                                <tr><td colspan="7" class="text-center text-muted small py-2">Select a source and items above.</td></tr>
+                                <tr><td colspan="8" class="text-center text-muted small py-2">Select a source and items above.</td></tr>
                             </tbody>
                             <tfoot class="table-light">
                                 <tr>
-                                    <td colspan="6" class="text-end fw-semibold">TOTAL</td>
+                                    <td colspan="7" class="text-end fw-semibold">TOTAL</td>
                                     <td class="text-end fw-semibold" id="cpTotal">0.00</td>
                                 </tr>
                             </tfoot>
                         </table>
                     </div>
-                    <div class="form-text">Lines come from the selected source (readonly). Unit Price is editable only when the source has no price. The PO is saved to the Purchasing PO module awaiting WHSE Admin approval.</div>
+                    <div class="form-text">PRF lines are split across the System-Admin-approved suppliers: pick a supplier per row, divide the qty with <i class="bi bi-plus-square"></i> Split — the rows must total the requested qty. Unit Price follows the chosen supplier's approved price. Each supplier becomes a SEPARATE PO with its own PO number, printed sheet and approval; the POs are saved to the Purchasing PO module awaiting WHSE Admin approval.</div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -174,7 +178,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
     let sourceItems = [];   // fetched items of the chosen source
     let checkedIdx = new Set(); // indexes into sourceItems (selectable, pre-checked)
-    let linesState = [];     // {item_id, code, name, qty, uom, price, supplierName}
+    // One entry per PO line row. PRF items may have SEVERAL rows (split
+    // across approved suppliers): {itemIdx, item_id, code, name, uom,
+    // prfQty, suppliers[], supplierId, supplierName, price, qty}.
+    let linesState = [];
 
     function esc(s) {
         return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
@@ -249,72 +256,218 @@ document.addEventListener('DOMContentLoaded', function() {
         buildLines();
     });
 
-    // ── PO lines from checked source items (readonly source-only) ──
+    // ── PO lines from checked source items ──
+    function fmtQty(n) { return String(Math.round((Number(n) || 0) * 1000) / 1000); }
+
+    function itemSplitSum(itemIdx) {
+        let s = 0;
+        linesState.forEach(function(l) { if (l.itemIdx === itemIdx) s += Number(l.qty) || 0; });
+        return s;
+    }
+    function itemCount(itemIdx) {
+        let n = 0;
+        linesState.forEach(function(l) { if (l.itemIdx === itemIdx) n++; });
+        return n;
+    }
+
+    function prfRow(idx, supplier, qty) {
+        const it = sourceItems[idx];
+        const sups = it.suppliers || [];
+        const s = supplier || null;
+        return {
+            itemIdx: idx,
+            item_id: it.item_id,
+            code: it.code || '',
+            name: it.name || '',
+            uom: it.uom || '',
+            prfQty: Number(it.qty) || 0,
+            suppliers: sups,
+            supplierId: s ? s.id : null,
+            supplierName: s ? s.name : '',
+            price: s ? Number(s.price) : null,
+            qty: qty
+        };
+    }
+
     function buildLines() {
         const headerSupplier = supplierSel.value
             ? (supplierSel.options[supplierSel.selectedIndex].dataset.name || supplierSel.options[supplierSel.selectedIndex].textContent.trim())
             : '';
+        const isPrf = sourceType() === 'prf';
+        const prev = linesState;
+        const prevMrpPrice = {};
+        if (!isPrf) prev.forEach(function(l) { prevMrpPrice[l.itemIdx] = l.price; });
         linesState = [];
         sourceItems.forEach(function(it, idx) {
             if (!checkedIdx.has(idx) || !it.selectable) return;
-            linesState.push({
-                item_id: it.item_id,
-                code: it.code || '',
-                name: it.name || '',
-                qty: Number(it.qty) || 0,
-                uom: it.uom || '',
-                price: (it.price !== null && it.price !== undefined) ? Number(it.price) : null,
-                supplierName: (sourceType() === 'prf') ? (it.supplier || '') : headerSupplier
-            });
+            if (isPrf) {
+                // Keep existing split rows (supplier + qty edits) for items
+                // still ticked; new items start with one full-qty row.
+                const existing = prev.filter(function(l) { return l.itemIdx === idx; });
+                if (existing.length) {
+                    linesState = linesState.concat(existing);
+                } else {
+                    const row = prfRow(idx, null, Number(it.qty) || 0);
+                    const sups = it.suppliers || [];
+                    if (sups.length) {
+                        row.supplierId = sups[0].id;
+                        row.supplierName = sups[0].name;
+                        row.price = Number(sups[0].price);
+                    }
+                    linesState.push(row);
+                }
+            } else {
+                const hasPrice = (it.price !== null && it.price !== undefined);
+                linesState.push({
+                    itemIdx: idx,
+                    item_id: it.item_id,
+                    code: it.code || '',
+                    name: it.name || '',
+                    uom: it.uom || '',
+                    prfQty: null,
+                    suppliers: [],
+                    supplierId: null,
+                    supplierName: headerSupplier,
+                    price: (idx in prevMrpPrice) ? prevMrpPrice[idx] : (hasPrice ? Number(it.price) : null),
+                    qty: Number(it.qty) || 0
+                });
+            }
         });
         renderLines();
-        // PRF: header Supplier + TIN/address/terms come straight from the
-        // source's approved quote while all checked lines share one supplier.
-        if (sourceType() === 'prf') {
-            const checkedItems = sourceItems.filter(function(it, i) { return checkedIdx.has(i) && it.selectable; });
-            const uniqueSupplierIds = [...new Set(checkedItems.map(function(it) { return it.supplier_id; })
-                .filter(function(x) { return x !== null && x !== undefined; }))];
-            if (uniqueSupplierIds.length === 1) {
-                const sid = uniqueSupplierIds[0];
-                const first = checkedItems.find(function(it) { return it.supplier_id === sid; }) || {};
-                const optExists = [...supplierSel.options].some(function(o) { return Number(o.value) === Number(sid); });
-                if (optExists) supplierSel.value = String(sid);
-                document.getElementById('cpTin').value = first.supplier_tax || '';
-                document.getElementById('cpAddress').value = first.supplier_address || '';
-                document.getElementById('cpTerms').value = first.supplier_terms || '';
-                supplierNote.textContent = 'Suppliers come from each item\u2019s approved quote.';
-            } else {
-                supplierSel.value = '';
-                clearSupplierDisplay();
-                supplierNote.textContent = uniqueSupplierIds.length > 1
-                    ? 'Multiple suppliers on this PO — see the Supplier column in line items.'
-                    : 'Suppliers come from each item\u2019s approved quote.';
-            }
-        }
+        if (isPrf) updatePrfHeader();
         recalc();
+    }
+
+    // PRF header (Supplier / TIN / Address / Terms): follows the distinct
+    // approved suppliers used across the split lines.
+    function updatePrfHeader() {
+        const ids = [];
+        linesState.forEach(function(l) {
+            if (l.supplierId !== null && l.supplierId !== undefined && ids.indexOf(l.supplierId) === -1) ids.push(l.supplierId);
+        });
+        if (ids.length === 1) {
+            const sid = ids[0];
+            const optExists = [...supplierSel.options].some(function(o) { return Number(o.value) === Number(sid); });
+            if (optExists) supplierSel.value = String(sid);
+            let sup = null;
+            linesState.forEach(function(l) {
+                if (Number(l.supplierId) === Number(sid)) {
+                    (l.suppliers || []).forEach(function(s) { if (Number(s.id) === Number(sid)) sup = s; });
+                }
+            });
+            document.getElementById('cpTin').value = (sup && sup.tax) || '';
+            document.getElementById('cpAddress').value = (sup && sup.address) || '';
+            document.getElementById('cpTerms').value = (sup && sup.terms) || '';
+            supplierNote.textContent = 'Suppliers come from each item\u2019s approved quote.';
+        } else {
+            supplierSel.value = '';
+            clearSupplierDisplay();
+            supplierNote.textContent = ids.length > 1
+                ? 'Split PO — ' + ids.length + ' suppliers (see the Supplier column in line items).'
+                : 'Suppliers come from each item\u2019s approved quote.';
+        }
     }
 
     function renderLines() {
         if (!linesState.length) {
-            linesBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted small py-2">Tick at least one requested item above.</td></tr>';
+            linesBody.innerHTML = '<tr><td colspan="8" class="text-center text-muted small py-2">Tick at least one requested item above.</td></tr>';
             recalc();
             return;
         }
+        const isPrf = sourceType() === 'prf';
         linesBody.innerHTML = linesState.map(function(l, i) {
-            const priceLocked = l.price !== null && Number(l.price) > 0;
+            const priceLocked = l.price !== null && l.price !== undefined && Number(l.price) > 0;
+            let supCell;
+            if (isPrf) {
+                const opts = (l.suppliers || []).map(function(s) {
+                    return '<option value="' + s.id + '"' + (Number(s.id) === Number(l.supplierId) ? ' selected' : '') + '>' +
+                        esc(s.name) + ' — &#8369;' + Number(s.price).toFixed(2) + '</option>';
+                }).join('');
+                supCell = '<select class="form-select form-select-sm cp-line-supplier" data-i="' + i + '">' +
+                    '<option value="">Select approved supplier&hellip;</option>' + opts + '</select>';
+            } else {
+                supCell = '<small>' + esc(l.supplierName || '—') + '</small>';
+            }
+            let qtyCell;
+            if (isPrf) {
+                const sum = itemSplitSum(l.itemIdx);
+                const ok = Math.abs(sum - (l.prfQty || 0)) < 1e-6;
+                qtyCell = '<input type="number" class="form-control form-control-sm cp-line-qty" data-i="' + i + '" min="0.01" step="any" value="' + (Number(l.qty) || 0) + '">' +
+                    '<small class="d-block cp-line-rem ' + (ok ? 'text-muted' : 'text-danger') + '" data-i="' + i + '">' + fmtQty(sum) + '/' + fmtQty(l.prfQty || 0) + '</small>';
+            } else {
+                qtyCell = '<input type="number" class="form-control form-control-sm" value="' + l.qty + '" readonly>';
+            }
+            let actions = '';
+            if (isPrf) {
+                actions = '<button type="button" class="btn btn-sm btn-outline-secondary cp-split me-1" data-i="' + i + '" title="Split this qty across another approved supplier"><i class="bi bi-plus-square"></i> Split</button>';
+                if (itemCount(l.itemIdx) > 1) {
+                    actions += '<button type="button" class="btn btn-sm btn-outline-danger cp-unsplit" data-i="' + i + '" title="Remove this split row"><i class="bi bi-x-lg"></i></button>';
+                }
+            }
+            const priceVal = (l.price !== null && l.price !== undefined && Number(l.price) > 0) ? Number(l.price).toFixed(2) : '';
             return '<tr>' +
-                '<td><small>' + esc(l.supplierName || '—') + '</small></td>' +
+                '<td>' + supCell + '</td>' +
                 '<td><input type="text" class="form-control form-control-sm" value="' + esc(l.name) + '" readonly></td>' +
                 '<td><small>' + esc(l.code || '—') + '</small></td>' +
-                '<td><input type="number" class="form-control form-control-sm" value="' + l.qty + '" readonly></td>' +
+                '<td>' + qtyCell + '</td>' +
                 '<td>' + esc(l.uom || '—') + '</td>' +
-                '<td><input type="number" class="form-control form-control-sm cp-line-price" data-i="' + i + '" step="0.01" min="0" value="' + (priceLocked ? Number(l.price).toFixed(2) : '') + '" placeholder="0.00"' + (priceLocked ? ' readonly' : '') + '></td>' +
+                '<td><input type="number" class="form-control form-control-sm cp-line-price" data-i="' + i + '" step="0.01" min="0" value="' + priceVal + '" placeholder="0.00"' + (priceLocked ? ' readonly' : '') + '></td>' +
                 '<td class="text-end cp-line-amount small" data-i="' + i + '">' + money((Number(l.qty) || 0) * (Number(l.price) || 0)) + '</td>' +
+                '<td class="text-nowrap">' + actions + '</td>' +
                 '</tr>';
         }).join('');
         recalc();
     }
+
+    function refreshRemHints(itemIdx) {
+        const sum = itemSplitSum(itemIdx);
+        const prfQty = (linesState.find(function(l) { return l.itemIdx === itemIdx; }) || {}).prfQty || 0;
+        const ok = Math.abs(sum - prfQty) < 1e-6;
+        linesBody.querySelectorAll('.cp-line-rem').forEach(function(el) {
+            const j = parseInt(el.getAttribute('data-i'), 10);
+            const r = linesState[j];
+            if (!r || r.itemIdx !== itemIdx) return;
+            el.textContent = fmtQty(sum) + '/' + fmtQty(r.prfQty || 0);
+            el.classList.toggle('text-danger', !ok);
+            el.classList.toggle('text-muted', ok);
+        });
+    }
+
+    function applyQty(inp) {
+        const i = parseInt(inp.getAttribute('data-i'), 10);
+        const row = linesState[i];
+        if (!row) return;
+        const v = parseFloat(inp.value);
+        row.qty = isNaN(v) ? 0 : v;
+        const amtCell = linesBody.querySelector('.cp-line-amount[data-i="' + i + '"]');
+        if (amtCell) amtCell.textContent = money((Number(row.qty) || 0) * (Number(row.price) || 0));
+        refreshRemHints(row.itemIdx);
+        recalc();
+    }
+
+    linesBody.addEventListener('change', function(e) {
+        const sup = e.target.closest('.cp-line-supplier');
+        if (sup) {
+            const i = parseInt(sup.getAttribute('data-i'), 10);
+            const row = linesState[i];
+            if (!row) return;
+            const sid = parseInt(sup.value, 10);
+            const s = (row.suppliers || []).find(function(x) { return Number(x.id) === sid; }) || null;
+            row.supplierId = s ? s.id : null;
+            row.supplierName = s ? s.name : '';
+            row.price = s ? Number(s.price) : null;
+            renderLines();
+            updatePrfHeader();
+            recalc();
+            return;
+        }
+        const qty = e.target.closest('.cp-line-qty');
+        if (qty) applyQty(qty);
+    });
+
     linesBody.addEventListener('input', function(e) {
+        const qty = e.target.closest('.cp-line-qty');
+        if (qty) { applyQty(qty); return; }
         const inp = e.target.closest('.cp-line-price');
         if (!inp) return;
         const i = parseInt(inp.getAttribute('data-i'), 10);
@@ -323,6 +476,39 @@ document.addEventListener('DOMContentLoaded', function() {
         const amtCell = linesBody.querySelector('.cp-line-amount[data-i="' + i + '"]');
         if (amtCell) amtCell.textContent = money((Number(linesState[i].qty) || 0) * linesState[i].price);
         recalc();
+    });
+
+    linesBody.addEventListener('click', function(e) {
+        const split = e.target.closest('.cp-split');
+        if (split) {
+            const i = parseInt(split.getAttribute('data-i'), 10);
+            const row = linesState[i];
+            if (!row) return;
+            // Divide THIS row's qty in half so the item total stays intact.
+            const q = Number(row.qty) || 0;
+            const take = Math.ceil(q / 2);
+            row.qty = Math.round((q - take) * 1000) / 1000;
+            const newRow = Object.assign({}, row, { qty: take, supplierId: null, supplierName: '', price: null });
+            linesState.splice(i + 1, 0, newRow);
+            renderLines();
+            updatePrfHeader();
+            recalc();
+            return;
+        }
+        const un = e.target.closest('.cp-unsplit');
+        if (un) {
+            const i = parseInt(un.getAttribute('data-i'), 10);
+            const row = linesState[i];
+            if (!row || itemCount(row.itemIdx) <= 1) return;
+            // Fold this row's qty back into the item's first row so the
+            // total keeps matching the requested qty.
+            const first = linesState.find(function(l, j) { return j !== i && l.itemIdx === row.itemIdx; });
+            if (first) first.qty = Math.round(((Number(first.qty) || 0) + (Number(row.qty) || 0)) * 1000) / 1000;
+            linesState.splice(i, 1);
+            renderLines();
+            updatePrfHeader();
+            recalc();
+        }
     });
 
     function sourceType() { return typeSel.value; }
@@ -335,7 +521,7 @@ document.addEventListener('DOMContentLoaded', function() {
         checkedIdx = new Set();
         linesState = [];
         requestedWrap.classList.add('d-none');
-        linesBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
+        linesBody.innerHTML = '<tr><td colspan="8" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
         recalc();
         clearSupplierDisplay();
         const t = typeSel.value;
@@ -364,7 +550,7 @@ document.addEventListener('DOMContentLoaded', function() {
         checkedIdx = new Set();
         linesState = [];
         requestedWrap.classList.add('d-none');
-        linesBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
+        linesBody.innerHTML = '<tr><td colspan="8" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
         recalc();
         const t = typeSel.value;
         const id = sourceSel.value;
@@ -402,7 +588,7 @@ document.addEventListener('DOMContentLoaded', function() {
         typeSel.value = '';
         document.getElementById('cpSourceRef').value = '';
         requestedWrap.classList.add('d-none');
-        linesBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
+        linesBody.innerHTML = '<tr><td colspan="8" class="text-center text-muted small py-2">Select a source and items above.</td></tr>';
         sourceSel.innerHTML = '<option value="">Select source type first…</option>';
         sourceSel.disabled = true;
         resetSupplierMode();
@@ -431,21 +617,59 @@ document.addEventListener('DOMContentLoaded', function() {
             Dlg.alert('Tick at least one requested item.');
             return;
         }
-        let missingSupplier = 0;
         const lines = [];
-        linesState.forEach(function(l) {
-            if (!l.supplierName) { missingSupplier++; return; }
-            lines.push({
-                supplier_name: l.supplierName,
-                item_id: l.item_id,
-                quantity: l.qty,
-                unit_cost: Number(l.price) || 0
+        if (typeSel.value === 'prf') {
+            // PRF: every row needs an approved supplier + qty > 0, and each
+            // item's split rows must total the requested qty exactly.
+            let msg = null;
+            const byItem = {};
+            linesState.forEach(function(l) { (byItem[l.itemIdx] = byItem[l.itemIdx] || []).push(l); });
+            Object.keys(byItem).forEach(function(k) {
+                if (msg) return;
+                const rows = byItem[k];
+                const it = sourceItems[parseInt(k, 10)] || {};
+                const label = it.code || it.name || 'Item';
+                const total = Number(it.qty) || 0;
+                let sum = 0;
+                for (let r = 0; r < rows.length; r++) {
+                    if (!rows[r].supplierId) { msg = label + ': choose an approved supplier for every row.'; return; }
+                    if (!(Number(rows[r].qty) > 0)) { msg = label + ': every split row needs a qty greater than zero.'; return; }
+                    sum += Number(rows[r].qty) || 0;
+                }
+                if (!msg && Math.abs(sum - total) > 1e-6) {
+                    msg = label + ': split quantities total ' + fmtQty(sum) + ' of ' + fmtQty(total) + ' ' + (it.uom || '') +
+                        ' — they must add up to the requested qty.';
+                }
             });
-        });
-        if (missingSupplier) {
-            e.preventDefault();
-            Dlg.alert(missingSupplier + ' item(s) have no approved supplier — the System Admin must approve a supplier first.');
-            return;
+            if (msg) {
+                e.preventDefault();
+                Dlg.alert(msg);
+                return;
+            }
+            linesState.forEach(function(l) {
+                lines.push({
+                    supplier_name: l.supplierName,
+                    item_id: l.item_id,
+                    quantity: Number(l.qty),
+                    unit_cost: Number(l.price) || 0
+                });
+            });
+        } else {
+            let missingSupplier = 0;
+            linesState.forEach(function(l) {
+                if (!l.supplierName) { missingSupplier++; return; }
+                lines.push({
+                    supplier_name: l.supplierName,
+                    item_id: l.item_id,
+                    quantity: l.qty,
+                    unit_cost: Number(l.price) || 0
+                });
+            });
+            if (missingSupplier) {
+                e.preventDefault();
+                Dlg.alert(missingSupplier + ' item(s) have no supplier — select a supplier in the PO header first.');
+                return;
+            }
         }
         if (lines.length !== linesState.length) {
             e.preventDefault();

@@ -2572,6 +2572,15 @@ class WarehouseController {
         $data['tabCounts'] = $this->warehouseModel->getPurchasingTabCounts(true);
         $data['suppliers'] = $this->warehouseModel->getSuppliers();
         $data['mrpRunLines'] = $this->warehouseModel->getSupplierOrdersByRuns($runIds);
+        // Latest supplier price per item — embedded so the Process modal can
+        // auto-fill Unit Cost when a supplier is picked (no extra fetch).
+        $priceItemIds = [];
+        foreach ($data['mrpRunLines'] as $runLines) {
+            foreach ($runLines as $l) {
+                if (!empty($l['item_id'])) $priceItemIds[] = (int) $l['item_id'];
+            }
+        }
+        $data['itemSupplierPrices'] = $this->warehouseModel->getLatestSupplierPricesForItems($priceItemIds);
         $data['readOnly'] = (($_SESSION['department'] ?? '') !== 'warehouse');
         // MRP dual-approval gate, step 1: only flagged warehouse users see/use
         // the Approve/Reject buttons on pending_whse_approval rows.
@@ -3030,6 +3039,90 @@ class WarehouseController {
                 throw new \RuntimeException('Add at least one line (supplier, item, quantity) to the PO.');
             }
 
+            // PRF-sourced POs: only System-Admin-approved suppliers, and each
+            // ordered item's lines (the split rows) must total the requested
+            // qty exactly. MRP / manual cart POs carry no PRF source_ref.
+            $sourceRef = trim($_POST['source_ref'] ?? '');
+            if ($sourceRef !== '') {
+                $conn = \App\Core\BaseModel::getConnection();
+                $prStmt = $conn->prepare(
+                    "SELECT pr_id FROM purchase_requests
+                     WHERE pr_number = :ref AND remove = 0
+                       AND status IN ('submitted','approved')"
+                );
+                $prStmt->execute(['ref' => $sourceRef]);
+                $prId = (int) $prStmt->fetchColumn();
+                if ($prId > 0) {
+                    // Items already covered by a live PO line for this PRF
+                    // cannot be ordered again (rejected/cancelled lines free
+                    // the item up again).
+                    $ordStmt = $conn->prepare(
+                        "SELECT DISTINCT item_id FROM supplier_orders
+                         WHERE remove = 0 AND source_ref = :ref
+                           AND status NOT IN ('cancelled','rejected')"
+                    );
+                    $ordStmt->execute(['ref' => $sourceRef]);
+                    $alreadyOrdered = [];
+                    foreach ($ordStmt->fetchAll(\PDO::FETCH_COLUMN) as $iid) {
+                        $alreadyOrdered[(int) $iid] = true;
+                    }
+
+                    $apStmt = $conn->prepare(
+                        "SELECT pri.item_id, pri.qty, pri.item_code, s.supplier_name
+                         FROM purchase_request_items pri
+                         JOIN purchase_request_suppliers ps
+                           ON ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
+                         JOIN suppliers s ON s.supplier_id = ps.supplier_id
+                         WHERE pri.pr_id = :pr_id AND pri.item_id IS NOT NULL"
+                    );
+                    $apStmt->execute(['pr_id' => $prId]);
+                    $approved = [];
+                    foreach ($apStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        $iid = (int) $row['item_id'];
+                        if (!isset($approved[$iid])) {
+                            $approved[$iid] = [
+                                'qty'   => (float) $row['qty'],
+                                'code'  => (string) ($row['item_code'] ?? ''),
+                                'names' => [],
+                            ];
+                        }
+                        $approved[$iid]['names'][strtolower(trim((string) $row['supplier_name']))] = true;
+                    }
+                    $sums = [];
+                    foreach ($clean as $line) {
+                        $iid = $line['item_id'];
+                        if (!isset($approved[$iid])) {
+                            throw new \RuntimeException(
+                                'Item is not part of ' . $sourceRef . ' (line item missing or not requested).'
+                            );
+                        }
+                        if (isset($alreadyOrdered[$iid])) {
+                            throw new \RuntimeException(
+                                ($approved[$iid]['code'] ?: 'An item') . ' already has an open PO line on '
+                                . $sourceRef . ' — it cannot be ordered again.'
+                            );
+                        }
+                        $nameKey = strtolower(trim($line['supplier_name']));
+                        if (!isset($approved[$iid]['names'][$nameKey])) {
+                            throw new \RuntimeException(
+                                'Supplier "' . $line['supplier_name'] . '" is not an approved supplier for '
+                                . ($approved[$iid]['code'] ?: 'that item') . ' on ' . $sourceRef . '.'
+                            );
+                        }
+                        $sums[$iid] = ($sums[$iid] ?? 0) + $line['quantity'];
+                    }
+                    foreach ($sums as $iid => $sum) {
+                        $want = $approved[$iid]['qty'];
+                        if (abs($sum - $want) > 0.0001) {
+                            throw new \RuntimeException(
+                                ($approved[$iid]['code'] ?: 'Item') . ': ordered quantity ' . (0 + round($sum, 4))
+                                . ' must equal the requested ' . (0 + round($want, 4)) . ' on ' . $sourceRef . '.'
+                            );
+                        }
+                    }
+                }
+            }
+
             $result = $this->warehouseModel->createManualPoGroup([
                 'order_date' => $_POST['order_date'] ?: null,
                 'expected_date' => $_POST['expected_date'] ?: null,
@@ -3040,14 +3133,24 @@ class WarehouseController {
             ], $clean);
 
             $n = (int) $result['line_count'];
-            $audit = 'Purchasing PO created - group #' . $result['po_group_id'] . ' - ' . $n
-                . ' line(s) awaiting WHSE Admin approval.';
+            $groupIds = array_map('intval', (array) ($result['group_ids'] ?? [$result['po_group_id']]));
+            if (count($groupIds) > 1) {
+                // One PO per supplier — each gets its own PO number / print /
+                // approval decision.
+                $audit = 'Purchasing PO created - ' . count($groupIds) . ' POs (one per supplier), groups #'
+                    . implode(', #', $groupIds) . ' - ' . $n . ' line(s) awaiting WHSE Admin approval.';
+            } else {
+                $audit = 'Purchasing PO created - group #' . $result['po_group_id'] . ' - ' . $n
+                    . ' line(s) awaiting WHSE Admin approval.';
+            }
             $_SESSION['success'] = $audit;
             AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
-                null, ['status' => 'pending_whse_approval', 'po_group_id' => $result['po_group_id']],
+                null, ['status' => 'pending_whse_approval', 'po_group_id' => $result['po_group_id'],
+                       'group_ids' => $groupIds],
                 'supplier_orders', null);
             // "Create and Print": jump straight to the data-only print overlay
-            // (po_group_id doubles as the first line's supplier_order_id).
+            // of the FIRST group (split POs print the rest from their own
+            // Print buttons; po_group_id doubles as the first line's id).
             if (!empty($_POST['open_print']) && !empty($result['po_group_id'])) {
                 $printUrl = '?controller=warehouse&action=printPoForm&id=' . (int) $result['po_group_id'];
             }
@@ -3068,19 +3171,43 @@ class WarehouseController {
                 throw new \RuntimeException('POST required.');
             }
             $this->enforceWarehouseApproverAccess();
-            $id = intval($_POST['supplier_order_id'] ?? 0);
-            if ($id <= 0) throw new \RuntimeException('Invalid PO.');
+            // One line id (list row button) or a CSV of line ids (the MRP
+            // Source View modal's "Approve All") — each DISTINCT supplier
+            // group of the selection is approved as its own PO.
+            $ids = array_values(array_filter(array_map('intval', explode(',', (string) ($_POST['supplier_order_id'] ?? '')))));
+            if (!count($ids)) throw new \RuntimeException('Invalid PO.');
+            $groups = $this->warehouseModel->getPendingPoGroupsForLines($ids);
+            if (!count($groups)) {
+                throw new \RuntimeException('No PO lines in this selection are awaiting WHSE Admin approval.');
+            }
             $label = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'unknown') . ' (' . ($_SESSION['department'] ?? '') . ')';
-            $result = $this->warehouseModel->approveManualPoGroup($id, $label);
-            $audit = 'Purchasing PO group #' . $result['po_group_id']
-                . ' approved at the WHSE Admin stage - ' . $result['moved']
-                . ' line(s) now awaiting System Admin approval.';
+            $moved = 0;
+            $done = [];
+            $skipped = 0;
+            foreach ($groups as $gid => $repId) {
+                try {
+                    $result = $this->warehouseModel->approveManualPoGroup($repId, $label);
+                    $moved += (int) $result['moved'];
+                    $done[] = (int) $result['po_group_id'];
+                } catch (\Exception $inner) {
+                    $skipped++;   // group decided elsewhere meanwhile — keep going
+                }
+            }
+            if (!count($done)) {
+                throw new \RuntimeException('No PO groups could be approved — they may already be decided. Refresh and try again.');
+            }
+            $groupList = '#' . implode(', #', $done);
+            $audit = (count($done) > 1 ? 'Purchasing PO groups ' . $groupList : 'Purchasing PO group ' . $groupList)
+                . ' approved at the WHSE Admin stage - ' . $moved
+                . ' line(s) now awaiting System Admin approval.'
+                . ($skipped ? ' (' . $skipped . ' group(s) skipped - already decided)' : '');
             $_SESSION['success'] = $audit;
             AuditModel::log($_SESSION['user_id'], 'APPROVE', 'warehouse', $audit,
-                ['status' => 'pending_whse_approval'], ['status' => 'pending_admin_approval'],
-                'po_group', $result['po_group_id']);
+                ['status' => 'pending_whse_approval'],
+                ['status' => 'pending_admin_approval', 'group_ids' => $done],
+                'po_group', count($done) === 1 ? $done[0] : null);
             NotificationHelper::create('po', 'Purchasing PO Awaiting System Admin',
-                'Group #' . $result['po_group_id'] . ' - ' . $result['moved']
+                (count($done) > 1 ? 'Groups ' : 'Group ') . $groupList . ' - ' . $moved
                 . ' PO line(s) passed WHSE Admin approval; System Admin approval required.',
                 'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
         } catch (\Exception $e) {
@@ -3100,21 +3227,43 @@ class WarehouseController {
                 throw new \RuntimeException('POST required.');
             }
             $this->enforceWarehouseApproverAccess();
-            $id = intval($_POST['supplier_order_id'] ?? 0);
-            if ($id <= 0) throw new \RuntimeException('Invalid PO.');
+            // Same CSV contract as approveManualPo (row button = single id,
+            // View modal "Reject" = every pending group of the source).
+            $ids = array_values(array_filter(array_map('intval', explode(',', (string) ($_POST['supplier_order_id'] ?? '')))));
+            if (!count($ids)) throw new \RuntimeException('Invalid PO.');
             $reason = trim($_POST['reject_reason'] ?? '');
             if ($reason === '') {
                 throw new \RuntimeException('A rejection reason is required.');
             }
+            $groups = $this->warehouseModel->getPendingPoGroupsForLines($ids);
+            if (!count($groups)) {
+                throw new \RuntimeException('No PO lines in this selection are awaiting WHSE Admin approval.');
+            }
             $label = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'unknown') . ' (' . ($_SESSION['department'] ?? '') . ')';
-            $result = $this->warehouseModel->rejectManualPoGroup($id, $reason, $label);
-            $audit = 'Purchasing PO group #' . $result['po_group_id']
-                . ' rejected at the WHSE Admin stage - ' . $result['cancelled']
-                . ' line(s) cancelled. Reason: ' . $reason;
+            $cancelled = 0;
+            $done = [];
+            $skipped = 0;
+            foreach ($groups as $gid => $repId) {
+                try {
+                    $result = $this->warehouseModel->rejectManualPoGroup($repId, $reason, $label);
+                    $cancelled += (int) $result['cancelled'];
+                    $done[] = (int) $result['po_group_id'];
+                } catch (\Exception $inner) {
+                    $skipped++;   // group decided elsewhere meanwhile — keep going
+                }
+            }
+            if (!count($done)) {
+                throw new \RuntimeException('No PO groups could be rejected — they may already be decided. Refresh and try again.');
+            }
+            $groupList = '#' . implode(', #', $done);
+            $audit = (count($done) > 1 ? 'Purchasing PO groups ' . $groupList : 'Purchasing PO group ' . $groupList)
+                . ' rejected at the WHSE Admin stage - ' . $cancelled
+                . ' line(s) cancelled. Reason: ' . $reason
+                . ($skipped ? ' (' . $skipped . ' group(s) skipped - already decided)' : '');
             $_SESSION['success'] = $audit;
             AuditModel::log($_SESSION['user_id'], 'REJECT', 'warehouse', $audit,
-                ['status' => 'pending_whse_approval'], ['status' => 'cancelled'],
-                'po_group', $result['po_group_id']);
+                ['status' => 'pending_whse_approval'], ['status' => 'cancelled', 'group_ids' => $done],
+                'po_group', count($done) === 1 ? $done[0] : null);
         } catch (\Exception $e) {
             $_SESSION['error'] = $e->getMessage();
         }
@@ -3218,9 +3367,12 @@ class WarehouseController {
     }
 
     /**
-     * Group Process for an MRP source: one modal submit moves EVERY requested
-     * line of the run to pending_admin_approval (System Admin), each line with
-     * its own supplier/qty/cost and the shared header (dates + one PO REF).
+     * Flow step "procurement assigns supplier": one modal submit moves EVERY
+     * requested line of the run to pending_supplier_approval (System Admin
+     * approves the supplier next — no WHSE gate), each line with its own
+     * supplier/qty/cost — a line may be SPLIT across suppliers, and each
+     * supplier becomes its own PO group. Dates + PO REF are collected at
+     * Create PO time (createMrpGroupPo).
      */
     public function processMrpGroupPo() {
         $this->enforceReadOnlyPurchasingPo();
@@ -3252,24 +3404,32 @@ class WarehouseController {
                 ];
             }
 
-            $moved = $this->warehouseModel->processMrpPoGroup($runId, [
-                'order_date' => $_POST['order_date'] ?: null,
-                'expected_date' => $_POST['expected_date'] ?: null,
-                'po_ref' => trim($_POST['po_ref'] ?? '') ?: null,
-            ], $clean);
+            $result = $this->warehouseModel->processMrpPoGroup($runId, $clean);
+            $moved = (int) $result['moved'];
+            $groupIds = array_map('intval', (array) $result['group_ids']);
 
-            $audit = 'MRP source processed as a group - run #' . $runId . ' - ' . $moved
-                . ' line(s) saved as pending_whse_approval drafts (WHSE Admin gate first).';
-            $_SESSION['success'] = $moved . ' line(s) processed for MRP run #' . $runId
-                . ' — saved as PO drafts awaiting WHSE Admin approval, then System Admin.';
+            if (count($groupIds) > 1) {
+                $audit = 'MRP source processed - ' . count($groupIds) . ' supplier PO group(s), groups #'
+                    . implode(', #', $groupIds) . ' - run #' . $runId . ' - ' . $moved
+                    . ' line(s) saved as pending_supplier_approval.';
+                $_SESSION['success'] = $moved . ' line(s) processed for MRP run #' . $runId . ' — '
+                    . count($groupIds) . ' supplier group(s) (groups #' . implode(', #', $groupIds)
+                    . ') awaiting System Admin supplier approval.';
+            } else {
+                $audit = 'MRP source processed - run #' . $runId . ' - ' . $moved
+                    . ' line(s) saved as pending_supplier_approval (System Admin supplier gate).';
+                $_SESSION['success'] = $moved . ' line(s) processed for MRP run #' . $runId
+                    . ' — saved awaiting System Admin supplier approval.';
+            }
             AuditModel::log($_SESSION['user_id'], 'PROCESS', 'warehouse', $audit,
-                ['status' => 'requested'], ['status' => 'pending_whse_approval', 'mrp_run_id' => $runId],
+                ['status' => 'requested'],
+                ['status' => 'pending_supplier_approval', 'mrp_run_id' => $runId, 'group_ids' => $groupIds],
                 'mrp_run', $runId);
             try {
-                NotificationHelper::create('po', 'MRP PO Drafts Awaiting WHSE Admin',
+                NotificationHelper::create('po', 'MRP Suppliers Awaiting System Admin',
                     'MRP run #' . $runId . ' — ' . $moved
-                    . ' PO draft line(s) saved by Procurement; WHSE Admin approval required first, then System Admin, before Receiving.',
-                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=approval', $_SESSION['user_id'] ?? null);
+                    . ' line(s) assigned supplier(s) by Procurement; System Admin must approve the supplier(s) before a PO can be created.',
+                    'admin', '?controller=admin&action=approvals', $_SESSION['user_id'] ?? null);
             } catch (\Exception $e) {
                 error_log('mrpGroup notification error: ' . $e->getMessage());
             }
@@ -3277,6 +3437,54 @@ class WarehouseController {
             $_SESSION['error'] = $e->getMessage();
         }
         header('Location: ?controller=warehouse&action=purchasingPo&tab=approval');
+        exit;
+    }
+
+    /**
+     * Flow step "procurement creates the PO": the System-Admin-approved
+     * supplier lines of the run become Active POs ('pending') with the shared
+     * dates + PO REF. No further approval — the supplier approval was the
+     * control gate. One PO group (own number/print) per supplier.
+     */
+    public function createMrpGroupPo() {
+        $this->enforceReadOnlyPurchasingPo();
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            header('Location: ?controller=warehouse&action=purchasingPo');
+            exit;
+        }
+        try {
+            $runId = intval($_POST['mrp_run_id'] ?? 0);
+            if ($runId <= 0) throw new \RuntimeException('Invalid MRP run.');
+
+            $result = $this->warehouseModel->createMrpGroupPo($runId, [
+                'order_date' => ($_POST['order_date'] ?? '') ?: null,
+                'expected_date' => ($_POST['expected_date'] ?? '') ?: null,
+                'po_ref' => trim($_POST['po_ref'] ?? '') ?: null,
+            ]);
+            $moved = (int) $result['moved'];
+            $groupIds = array_map('intval', (array) $result['group_ids']);
+
+            $audit = 'PO created from MRP source - run #' . $runId . ' - ' . count($groupIds)
+                . ' supplier PO group(s) (#' . implode(', #', $groupIds) . '), ' . $moved
+                . ' line(s) now Active (pending) for Receiving.';
+            $_SESSION['success'] = $moved . ' line(s) of MRP run #' . $runId . ' turned into '
+                . count($groupIds) . ' Active PO(s) (groups #' . implode(', #', $groupIds) . ') — awaiting Receiving.';
+            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
+                ['status' => 'supplier_approved'],
+                ['status' => 'pending', 'mrp_run_id' => $runId, 'group_ids' => $groupIds],
+                'mrp_run', $runId);
+            try {
+                NotificationHelper::create('po', 'MRP PO Created — Active',
+                    'MRP run #' . $runId . ' — ' . $moved . ' line(s) activated as '
+                    . count($groupIds) . ' PO group(s); ready for Receiving.',
+                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=active', $_SESSION['user_id'] ?? null);
+            } catch (\Exception $e) {
+                error_log('createMrpGroupPo notification error: ' . $e->getMessage());
+            }
+        } catch (\Exception $e) {
+            $_SESSION['error'] = $e->getMessage();
+        }
+        header('Location: ?controller=warehouse&action=purchasingPo&tab=requested');
         exit;
     }
 

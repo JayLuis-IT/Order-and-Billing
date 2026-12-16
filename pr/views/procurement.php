@@ -17,6 +17,7 @@
                 <thead class="table-light">
                     <tr>
                         <th>Source</th>
+                        <th>PO #</th>
                         <th>Item Code</th>
                         <th>Item Description</th>
                         <th class="text-end">Qty</th>
@@ -28,14 +29,23 @@
                 </thead>
                 <tbody>
                     <?php if (!$poRows): ?>
-                    <tr><td colspan="8" class="text-center text-muted py-4">No PO transactions yet — use Create PO.</td></tr>
+                    <tr><td colspan="9" class="text-center text-muted py-4">No PO transactions yet — use Create PO.</td></tr>
                     <?php endif; ?>
                     <?php foreach ($poRows as $po):
                         $sourceVal = (string) ($po['source_ref'] ?? '');
+                        // PO number as printed on the sheet: the typed PO REF
+                        // when set, else PO-<group id> (ungrouped rows fall
+                        // back to their own line id, same as printPoForm).
+                        $poNo = trim((string) ($po['po_ref'] ?? ''));
+                        if ($poNo === '') {
+                            $gid = (int) ($po['po_group_id'] ?? 0) ?: (int) $po['supplier_order_id'];
+                            $poNo = 'PO-' . $gid;
+                        }
                         $signedPath = trim((string) ($po['source_signed_path'] ?? ''));
                     ?>
                     <tr>
                         <td class="fw-semibold text-nowrap"><?= htmlspecialchars($sourceVal) ?></td>
+                        <td class="fw-semibold text-nowrap"><?= htmlspecialchars($poNo) ?></td>
                         <td><code><?= htmlspecialchars($po['item_code']) ?></code></td>
                         <td><?= htmlspecialchars($po['item_description']) ?></td>
                         <td class="text-end"><?= formatQty($po['quantity']) ?></td>

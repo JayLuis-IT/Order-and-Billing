@@ -97,11 +97,13 @@ class PurchaseRequestModel extends BaseModel
     /** Supplier quotes for a PR; LEFT JOIN keeps rows visible even if the
      *  supplier master is later soft-deleted. Rows carry pri_id so the modal
      *  and print can merge quotes into their requested-item row, and
-     *  is_approved marks the quote the System Admin chose for that item. */
+     *  is_approved marks the quote(s) the System Admin chose for that item
+     *  (multiple suppliers may be approved per item), each with an optional
+     *  approval_remark. */
     public function getSuppliersForPr(int $prId): array
     {
         $stmt = self::getConnection()->prepare(
-            "SELECT prs.id, prs.pri_id, prs.supplier_id, prs.price, prs.is_approved, prs.date_created, s.supplier_name, s.status AS supplier_status
+            "SELECT prs.id, prs.pri_id, prs.supplier_id, prs.price, prs.is_approved, prs.approval_remark, prs.date_created, s.supplier_name, s.status AS supplier_status
              FROM purchase_request_suppliers prs
              LEFT JOIN suppliers s ON s.supplier_id = prs.supplier_id
              WHERE prs.pr_id = :pr_id AND prs.remove = 0

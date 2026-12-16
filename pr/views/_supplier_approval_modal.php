@@ -1,12 +1,13 @@
 <?php
 /**
  * System Admin supplier-approval modal (procurement queue, For Approval rows).
- * Per line item the admin picks EXACTLY ONE quoted supplier; submitting flags
- * the chosen quotes (purchase_request_suppliers.is_approved) and moves the
+ * Per line item the admin picks ONE OR MORE quoted suppliers (checkboxes),
+ * each with an optional remark; submitting flags the chosen quotes
+ * (purchase_request_suppliers.is_approved + approval_remark) and moves the
  * request for_approval -> submitted (requestor prints, signs, approves).
  *
- * Included by procurement.php. Trigger carries data-json = the row's
- * approval payload from PrController::procurement():
+ * Included by index.php. Trigger carries data-json = the row's
+ * approval payload from PrController::buildApprovalData():
  *   [{pri_id, item_name, qty, uom, quotes:[{id, supplier_name, price}]}, …]
  */
 ?>
@@ -32,12 +33,12 @@
                     </div>
 
                     <div class="mb-2">
-                        <h6 class="mb-0"><i class="bi bi-cart-check me-1"></i>Choose one supplier per requested item <span class="text-danger">*</span></h6>
+                        <h6 class="mb-0"><i class="bi bi-cart-check me-1"></i>Choose one or more suppliers per requested item <span class="text-danger">*</span></h6>
                     </div>
                     <div id="saItemsBody">
                         <div class="text-muted small py-2">Loading&hellip;</div>
                     </div>
-                    <div class="form-text">The chosen supplier is marked &check; Approved on the printed PRF; the request then returns to the requestor to print, sign and approve.</div>
+                    <div class="form-text">Each chosen supplier is marked &check; Approved with its remark on the printed PRF; the request then returns to the requestor to print, sign and approve.</div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -71,11 +72,15 @@ document.addEventListener('DOMContentLoaded', function() {
                 quotesHtml = '<div class="text-danger small"><i class="bi bi-exclamation-triangle me-1"></i>No supplier quotes — ask Procurement to quote this item first.</div>';
             } else {
                 quotesHtml = it.quotes.map(function(q) {
-                    return '<div class="form-check">' +
-                        '<input class="form-check-input sa-radio" type="radio" name="quote_' + it.pri_id + '" value="' + q.id + '" id="sa_q_' + q.id + '">' +
-                        '<label class="form-check-label" for="sa_q_' + q.id + '">' +
-                            '<strong>' + esc(q.supplier_name) + '</strong> &mdash; &#8369;' + Number(q.price).toFixed(2) +
-                        '</label></div>';
+                    return '<div class="border-start border-3 ps-2 mb-2">' +
+                        '<div class="form-check">' +
+                            '<input class="form-check-input sa-check" type="checkbox" name="approved_quote_id[]" value="' + q.id + '" id="sa_q_' + q.id + '" data-remark-id="sa_r_' + q.id + '">' +
+                            '<label class="form-check-label" for="sa_q_' + q.id + '">' +
+                                '<strong>' + esc(q.supplier_name) + '</strong> &mdash; &#8369;' + Number(q.price).toFixed(2) +
+                            '</label>' +
+                        '</div>' +
+                        '<input type="text" class="form-control form-control-sm ms-4 sa-remark" id="sa_r_' + q.id + '" name="approved_remark[' + q.id + ']" maxlength="500" placeholder="Remark (optional)" disabled>' +
+                    '</div>';
                 }).join('');
             }
             return '<div class="border rounded p-2 mb-2" data-pri="' + it.pri_id + '" data-quotes="' + ((it.quotes && it.quotes.length) || 0) + '">' +
@@ -103,6 +108,15 @@ document.addEventListener('DOMContentLoaded', function() {
         renderGroups(rows);
     });
 
+    // Enable a supplier's remark field only while its checkbox is ticked.
+    itemsBody.addEventListener('change', function(e) {
+        if (!e.target.classList || !e.target.classList.contains('sa-check')) return;
+        const rm = document.getElementById(e.target.getAttribute('data-remark-id') || '');
+        if (!rm) return;
+        rm.disabled = !e.target.checked;
+        if (!e.target.checked) rm.value = '';
+    });
+
     form.addEventListener('submit', function(e) {
         const groups = itemsBody.querySelectorAll('[data-pri]');
         if (!groups.length) {
@@ -112,12 +126,9 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         let unquoted = 0;
         let unselected = 0;
-        const values = [];
         groups.forEach(function(g) {
             if (g.getAttribute('data-quotes') === '0') { unquoted++; return; }
-            const checked = g.querySelector('.sa-radio:checked');
-            if (!checked) { unselected++; return; }
-            values.push(checked.value);
+            if (!g.querySelector('.sa-check:checked')) { unselected++; return; }
         });
         if (unquoted > 0) {
             e.preventDefault();
@@ -126,18 +137,10 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         if (unselected > 0) {
             e.preventDefault();
-            Dlg.alert('Select exactly one supplier for every requested item (' + unselected + ' item(s) missing a choice).');
+            Dlg.alert('Select at least one supplier for every requested item (' + unselected + ' item(s) missing a choice).');
             return;
         }
-        // Radios use per-item names — inject flat approved_quote_id[] hiddens.
-        form.querySelectorAll('input[name="approved_quote_id[]"]').forEach(function(i) { i.remove(); });
-        values.forEach(function(v) {
-            const i = document.createElement('input');
-            i.type = 'hidden';
-            i.name = 'approved_quote_id[]';
-            i.value = v;
-            form.appendChild(i);
-        });
+        // Checkboxes post approved_quote_id[] / approved_remark[id] natively.
     });
 });
 </script>

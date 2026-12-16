@@ -50,6 +50,13 @@ $sourceBlocks = [];   // block key => payload
 foreach ($orders as $o) {
     if (!in_array($o['status'], $decidableStatuses, true)) continue;
     $srcKey = $sourceKeyOf($o);
+    // Manual/cart POs split into ONE GROUP PER SUPPLIER — a shared po_ref
+    // may cover several po_group_ids, so append the Group #N badge text the
+    // row cell carries to keep each supplier's PO its own decision block
+    // (and its own separator + View/Print buttons).
+    if ($srcKey !== '' && empty($o['mrp_ref']) && !empty($o['po_group_id'])) {
+        $srcKey = $srcKey . ' Group #' . (int) $o['po_group_id'];
+    }
     if ($srcKey !== '') {
         $blockKey = $o['status'] . '|' . $srcKey;
         $sepKey = $srcKey;
@@ -199,6 +206,8 @@ foreach ($sourceBlocks as $blockKey => $b) {
                         <?= htmlspecialchars($o['po_ref_display']) ?>
                         <?php if (!empty($o['mrp_ref'])): ?>
                             <div class="mt-1"><span class="badge bg-secondary"><?= htmlspecialchars($o['mrp_ref']) ?></span></div>
+                        <?php elseif (!empty($o['po_group_id']) && trim($o['po_ref_display'] ?? '') !== '' && $o['po_ref_display'] !== '-'): ?>
+                            <div class="mt-1"><span class="badge bg-secondary"><?= 'Group #' . (int) $o['po_group_id'] ?></span></div>
                         <?php endif; ?>
                     </td>
                     <td>

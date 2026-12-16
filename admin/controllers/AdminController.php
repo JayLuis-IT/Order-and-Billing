@@ -2319,6 +2319,8 @@ public function deleteProductionHistory() {
     //   1. MRP requisitions passed to the System Admin gate (per run)
     //   2. Purchasing PO drafts awaiting admin approval (pending_admin_approval)
     //   3. Over-receipt requests awaiting approval (receiving guardrails)
+    //   4. MRP supplier approvals (pending_supplier_approval — procurement
+    //      assigned the supplier, System Admin confirms it with a remark)
     // Each future approval-bearing module plugs in as another section here.
 
     public function approvals() {
@@ -2326,6 +2328,11 @@ public function deleteProductionHistory() {
             $mrpRuns = $this->warehouseModel->getMrpApprovalRuns('sysadmin');
         } catch (\Exception $e) {
             $mrpRuns = [];
+        }
+        try {
+            $mrpSupplierRuns = $this->warehouseModel->getMrpSupplierApprovalRuns();
+        } catch (\Exception $e) {
+            $mrpSupplierRuns = [];
         }
         try {
             $poDrafts = $this->warehouseModel->getPurchasingPoFiltered(['status' => 'pending_admin_approval']);
@@ -2352,12 +2359,13 @@ public function deleteProductionHistory() {
         }
         $data['page_title'] = 'Approvals';
         $data['mrpRuns'] = $mrpRuns;
+        $data['mrpSupplierRuns'] = $mrpSupplierRuns;
         $data['poDrafts'] = $poDrafts;
         $data['decisionRuns'] = $decisionRuns;
         $data['overageRequests'] = $overageRequests;
         $data['decisionHistory'] = $decisionHistory;
         $data['isApprover'] = (($_SESSION['department'] ?? '') === 'admin');
-        $data['pendingCount'] = count($mrpRuns) + count($poDrafts) + count($overageRequests);
+        $data['pendingCount'] = count($mrpRuns) + count($mrpSupplierRuns) + count($poDrafts) + count($overageRequests);
         $this->render('approvals/index', $data);
     }
 
@@ -2615,6 +2623,10 @@ public function deleteProductionHistory() {
                 $ids = $this->poGroupIds();
                 $groupRef = trim($_POST['group_ref'] ?? '') ?: ('#' . implode('/#', $ids));
                 $label = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'unknown') . ' (' . ($_SESSION['department'] ?? '') . ')';
+                // Optional remark typed on the approve prompt — appended to
+                // every line's remarks trail and recorded in the audit log.
+                $remark = trim(strip_tags((string) ($_POST['approve_remark'] ?? '')));
+                $remark = mb_substr($remark, 0, 500);
                 $moved = 0;
                 $fail = [];
                 $statesBefore = [];
@@ -2623,7 +2635,7 @@ public function deleteProductionHistory() {
                     if (!$order) { $fail[] = $id; continue; }
                     try {
                         $statesBefore[] = ['supplier_order_id' => $id, 'status' => $order['status']];
-                        $this->warehouseModel->approvePurchaseOrderDraft($id, $label);
+                        $this->warehouseModel->approvePurchaseOrderDraft($id, $label, $remark);
                         $moved++;
                     } catch (\Exception $inner) {
                         $fail[] = $id;
@@ -2633,11 +2645,13 @@ public function deleteProductionHistory() {
                 $audit = 'PO draft group decided at the System Admin stage â€” ' . $groupRef . ' â€” '
                     . $moved . ' PO line(s) activated for Receiving';
                 if (count($fail)) $audit .= ' (' . count($fail) . ' line(s) skipped â€” already decided)';
+                if ($remark !== '') $audit .= ' — Remark: ' . $remark;
                 $_SESSION['success'] = 'Approved ' . $moved . ' PO line(s) in ' . $groupRef . ' â€” active for receiving.'
                     . (count($fail) ? ' ' . count($fail) . ' skipped (already decided).' : '');
                 AuditModel::log($_SESSION['user_id'], 'APPROVE', 'warehouse', $audit,
                     $statesBefore ? ['lines' => $statesBefore] : null,
-                    ['status' => 'pending'], 'po_draft_group', null);
+                    ['status' => 'pending'] + ($remark !== '' ? ['remark' => $remark] : []),
+                    'po_draft_group', null);
                 NotificationHelper::create('po', 'PO Drafts Approved for Receiving',
                     $groupRef . ' â€” ' . $moved . ' PO line(s) passed System Admin approval and are now Active for receiving.',
                     'warehouse', '?controller=warehouse&action=receivingPo');
@@ -2696,6 +2710,78 @@ public function deleteProductionHistory() {
     }
 
     // â”€â”€â”€ Receiving overage approval gate (System Admin) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    // ─── MRP supplier approval gate (System Admin) ─────────────────────────
+
+    /**
+     * Flow step 5: System Admin confirms the supplier(s) procurement assigned
+     * on an MRP source — whole run in one action, per-line optional remarks
+     * (posted as sup_remark[<line id>]). Lines move pending_supplier_approval
+     * → supplier_approved; Procurement can then create the PO.
+     */
+    public function approveMrpSuppliers() {
+        try {
+            if (($_SESSION['department'] ?? '') !== 'admin') {
+                $_SESSION['error'] = 'Only System Admins can approve MRP suppliers.';
+            } elseif ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+                $_SESSION['error'] = 'POST required.';
+            } else {
+                $ids = $this->poGroupIds();
+                $ref = trim($_POST['group_ref'] ?? '') ?: ('#' . implode('/#', $ids));
+                $label = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'unknown') . ' (' . ($_SESSION['department'] ?? '') . ')';
+                $remarks = (array) ($_POST['sup_remark'] ?? []);
+                $moved = $this->warehouseModel->approveMrpSupplierApproval($ids, $remarks, $label);
+                $audit = 'MRP supplier(s) approved at the System Admin stage — ' . $ref . ' — '
+                    . $moved . ' line(s) moved to supplier_approved (Procurement may now create the PO).';
+                $_SESSION['success'] = 'Approved the supplier(s) for ' . $ref . ' — '
+                    . $moved . ' line(s) ready for Procurement to create the PO.';
+                AuditModel::log($_SESSION['user_id'], 'APPROVE', 'warehouse', $audit,
+                    ['status' => 'pending_supplier_approval'],
+                    ['status' => 'supplier_approved', 'remarks' => $remarks],
+                    'mrp_supplier_group', null);
+                NotificationHelper::create('po', 'MRP Supplier(s) Approved — Create PO',
+                    $ref . ' — ' . $moved . ' line(s): the System Admin approved the supplier(s); Procurement can now create the PO.',
+                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=requested', $_SESSION['user_id'] ?? null);
+            }
+        } catch (\Exception $e) {
+            $_SESSION['error'] = $e->getMessage();
+        }
+        header('Location: ?controller=admin&action=approvals');
+        exit;
+    }
+
+    /** System Admin rejects the assigned supplier(s) of an MRP source —
+     *  every line of the run is cancelled with the reason. */
+    public function rejectMrpSuppliers() {
+        try {
+            if (($_SESSION['department'] ?? '') !== 'admin') {
+                $_SESSION['error'] = 'Only System Admins can reject MRP suppliers.';
+            } elseif ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+                $_SESSION['error'] = 'POST required.';
+            } else {
+                $ids = $this->poGroupIds();
+                $reason = trim($_POST['reject_reason'] ?? '');
+                if ($reason === '') throw new \RuntimeException('A rejection reason is required.');
+                $ref = trim($_POST['group_ref'] ?? '') ?: ('#' . implode('/#', $ids));
+                $label = ($_SESSION['full_name'] ?? $_SESSION['username'] ?? 'unknown') . ' (' . ($_SESSION['department'] ?? '') . ')';
+                $moved = $this->warehouseModel->rejectMrpSupplierApproval($ids, $reason, $label);
+                $audit = 'MRP supplier(s) rejected at the System Admin stage — ' . $ref . ' — '
+                    . $moved . ' line(s) cancelled. Reason: ' . $reason;
+                $_SESSION['success'] = 'Rejected the supplier(s) for ' . $ref . ' — ' . $moved . ' line(s) cancelled.';
+                AuditModel::log($_SESSION['user_id'], 'REJECT', 'warehouse', $audit,
+                    ['status' => 'pending_supplier_approval'],
+                    ['status' => 'cancelled', 'reason' => $reason],
+                    'mrp_supplier_group', null);
+                NotificationHelper::create('po', 'MRP Supplier(s) Rejected',
+                    $ref . ' — ' . $moved . ' line(s) rejected by the System Admin. Reason: ' . $reason,
+                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=approval', $_SESSION['user_id'] ?? null);
+            }
+        } catch (\Exception $e) {
+            $_SESSION['error'] = $e->getMessage();
+        }
+        header('Location: ?controller=admin&action=approvals');
+        exit;
+    }
 
     public function approveOverageRequest() {
         try {

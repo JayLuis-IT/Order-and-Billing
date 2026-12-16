@@ -47,7 +47,7 @@ class RoleHelper
         'suppliers' => ['suppliers', 'supplierCreate', 'supplierUpdate', 'supplierToggleStatus'],
         'purchasing_po' => [
             'purchasingPo', 'createPurchasingPo', 'processPurchasingPo', 'batchProcessPurchasingPo',
-            'processMrpGroupPo',
+            'processMrpGroupPo', 'createMrpGroupPo',
             'cancelPurchasingPo', 'updatePurchasingPo', 'deletePurchasingPo',
             'approveManualPo', 'rejectManualPo', 'printPurchasingPo',
         ],

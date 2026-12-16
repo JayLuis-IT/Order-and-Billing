@@ -142,9 +142,14 @@ $classLabel = $pr['classification'] === 'repeat_order' ? 'Repeat Order' : 'New';
                     <td><?php
                         if ($q) {
                             $qName = ($q['supplier_name'] ?? '') !== '' ? $q['supplier_name'] : ('Supplier #' . $q['supplier_id']);
-                            echo !empty($q['is_approved'])
-                                ? '<strong>' . $fmt($qName) . ' &#10003; Approved</strong>'
-                                : $fmt($qName);
+                            if (!empty($q['is_approved'])) {
+                                echo '<strong>' . $fmt($qName) . ' &#10003; Approved</strong>';
+                                if (!empty($q['approval_remark'])) {
+                                    echo '<br><small>Remark: ' . $fmt($q['approval_remark']) . '</small>';
+                                }
+                            } else {
+                                echo $fmt($qName);
+                            }
                         }
                     ?></td>
                     <td class="r"><?= $q ? '&#8369;' . $fmt(number_format((float) $q['price'], 2)) : '' ?></td>

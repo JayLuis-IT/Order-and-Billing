@@ -494,7 +494,8 @@ class PrController {
         exit;
     }
 
-    /** System Admin picks the approved supplier for every line item:
+    /** System Admin picks one or more approved suppliers for every line item
+     *  (each with an optional remark):
      *  for_approval -> submitted (back to the requestor to print/sign). */
     public function approveSuppliers() {
         if (($_SESSION['department'] ?? '') !== 'admin') {
@@ -521,8 +522,8 @@ class PrController {
             exit;
         }
 
-        // Existing quotes grouped by line item — the pick must cover every
-        // quoted item exactly once.
+        // Existing quotes grouped by line item — every quoted item must be
+        // covered by at least one approved supplier.
         $quotesByItem = [];
         foreach ($this->prModel->getSuppliersForPr($prId) as $q) {
             $quotesByItem[(int) $q['pri_id']][] = (int) $q['id'];
@@ -533,9 +534,18 @@ class PrController {
             exit;
         }
 
-        $chosen = array_map('intval', array_filter((array) ($_POST['approved_quote_id'] ?? '')));
+        // Only quote ids belonging to this PR count.
+        $validIds = [];
+        foreach ($quotesByItem as $quoteIds) {
+            foreach ($quoteIds as $qid) {
+                $validIds[$qid] = true;
+            }
+        }
+        $chosen = array_values(array_intersect(
+            array_unique(array_map('intval', array_filter((array) ($_POST['approved_quote_id'] ?? '')))),
+            array_keys($validIds)
+        ));
         $chosenSet = array_flip($chosen);
-        $covered = [];
         foreach ($quotesByItem as $priId => $quoteIds) {
             $picked = 0;
             foreach ($quoteIds as $qid) {
@@ -543,38 +553,65 @@ class PrController {
                     $picked++;
                 }
             }
-            if ($picked !== 1) {
-                $_SESSION['error'] = $picked === 0
-                    ? 'Select exactly one supplier for every requested item.'
-                    : 'Select only one supplier per requested item.';
+            if ($picked < 1) {
+                $_SESSION['error'] = 'Select at least one supplier for every requested item.';
                 header('Location: ' . $back);
                 exit;
             }
-            $covered[] = $priId;
+        }
+
+        // Per-supplier remarks — only the chosen quotes keep theirs.
+        $remarks = [];
+        $rawRemarks = (array) ($_POST['approved_remark'] ?? []);
+        foreach ($chosen as $qid) {
+            $remark = trim(strip_tags((string) ($rawRemarks[$qid] ?? ($rawRemarks[(string) $qid] ?? ''))));
+            $remarks[$qid] = mb_substr($remark, 0, 500);
         }
 
         try {
-            // One statement: chosen quotes flagged, the rest of this PR cleared.
-            $in = implode(', ', array_map('intval', $chosen));
-            $stmt = \App\Core\BaseModel::getConnection()->prepare(
+            $conn = \App\Core\BaseModel::getConnection();
+            $conn->beginTransaction();
+
+            // Clear every quote of this PR, then flag the chosen ones with
+            // their remark (parameterized per quote id).
+            $clear = $conn->prepare(
                 "UPDATE purchase_request_suppliers
-                 SET is_approved = (id IN ({$in}))
+                 SET is_approved = 0, approval_remark = NULL
                  WHERE pr_id = :pr_id"
             );
-            $stmt->execute(['pr_id' => $prId]);
+            $clear->execute(['pr_id' => $prId]);
+
+            $approve = $conn->prepare(
+                "UPDATE purchase_request_suppliers
+                 SET is_approved = 1, approval_remark = :remark
+                 WHERE id = :id AND pr_id = :pr_id"
+            );
+            foreach ($chosen as $qid) {
+                $approve->execute([
+                    'remark' => $remarks[$qid] !== '' ? $remarks[$qid] : null,
+                    'id'     => $qid,
+                    'pr_id'  => $prId,
+                ]);
+            }
 
             if (!$this->prModel->markSubmitted($prId)) {
+                $conn->rollBack();
                 $_SESSION['error'] = 'This request is no longer awaiting supplier approval.';
                 header('Location: ' . $back);
                 exit;
             }
+            $conn->commit();
+
             AuditModel::log($_SESSION['user_id'], 'UPDATE', 'pr',
-                'Approved supplier(s) for ' . $pr['pr_number'] . ' (' . count($chosen) . ' line item(s)) and returned it to the requestor (for_approval -> submitted)',
+                'Approved supplier(s) for ' . $pr['pr_number'] . ' (' . count($chosen) . ' quote(s) across ' . count($quotesByItem) . ' line item(s)) and returned it to the requestor (for_approval -> submitted)',
                 ['status' => 'for_approval'],
-                ['status' => 'submitted', 'approved_quote_ids' => $chosen],
+                ['status' => 'submitted', 'approved_quote_ids' => $chosen, 'approval_remarks' => $remarks],
                 'purchase_request', $prId);
             $_SESSION['success'] = 'Supplier(s) approved for ' . $pr['pr_number'] . ' — the request now goes to the requestor to print, sign and approve.';
         } catch (\Throwable $e) {
+            if (isset($conn) && $conn->inTransaction()) {
+                $conn->rollBack();
+            }
             error_log('approveSuppliers error: ' . $e->getMessage());
             $_SESSION['error'] = 'Failed to approve suppliers.';
         }
@@ -690,20 +727,9 @@ class PrController {
         }
 
         if ($type === 'prf') {
-            // PRF lines + the System-Admin-approved supplier/price per line.
+            // PRF lines still awaiting a PO (no live PO line for this item yet).
             $stmt = $conn->prepare(
-                "SELECT pri.pri_id, pri.item_id, pri.item_code, pri.item_name, pri.qty, pri.uom,
-                        (SELECT s2.supplier_id FROM purchase_request_suppliers ps
-                         JOIN suppliers s2 ON s2.supplier_id = ps.supplier_id
-                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
-                         ORDER BY ps.id DESC LIMIT 1) AS approved_supplier_id,
-                        (SELECT s2.supplier_name FROM purchase_request_suppliers ps
-                         JOIN suppliers s2 ON s2.supplier_id = ps.supplier_id
-                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
-                         ORDER BY ps.id DESC LIMIT 1) AS approved_supplier_name,
-                        (SELECT ps.price FROM purchase_request_suppliers ps
-                         WHERE ps.pri_id = pri.pri_id AND ps.is_approved = 1 AND ps.remove = 0
-                         ORDER BY ps.id DESC LIMIT 1) AS approved_price
+                "SELECT pri.pri_id, pri.item_id, pri.item_code, pri.item_name, pri.qty, pri.uom
                  FROM purchase_request_items pri
                  JOIN purchase_requests pr ON pr.pr_id = pri.pr_id AND pr.remove = 0
                  WHERE pri.pr_id = :pr_id
@@ -716,26 +742,64 @@ class PrController {
             );
             $stmt->execute(['pr_id' => $id]);
             $items = [];
+            $priIds = [];
             foreach ($stmt->fetchAll() as $r) {
+                $priId = (int) $r['pri_id'];
+                $priIds[$priId] = true;
                 $items[] = [
-                    'pri_id'      => (int) $r['pri_id'],
+                    'pri_id'      => $priId,
                     'item_id'     => $r['item_id'] !== null ? (int) $r['item_id'] : null,
                     'code'        => (string) ($r['item_code'] ?? ''),
-                    'name'        => (string) $r['item_name'],
+                    'name'        => (string) ($r['item_name'] ?? ''),
                     'qty'         => (float) $r['qty'],
                     'uom'         => (string) ($r['uom'] ?? ''),
-                    'supplier_id' => $r['approved_supplier_id'] !== null ? (int) $r['approved_supplier_id'] : null,
-                    'supplier'    => (string) ($r['approved_supplier_name'] ?? ''),
-                    'price'       => $r['approved_price'] !== null ? (float) $r['approved_price'] : null,
+                    'supplier_id' => null,
+                    'supplier'    => '',
+                    'price'       => null,
                     'selectable'  => $r['item_id'] !== null,
+                    'suppliers'   => [],
                 ];
             }
-            // Hydrate TIN / address / terms of the approved suppliers so the
+            // EVERY System-Admin-approved quote per line — the modal lets the
+            // buyer split the line qty across several of them.
+            if ($priIds) {
+                $in = implode(',', array_fill(0, count($priIds), '?'));
+                $q = $conn->prepare(
+                    "SELECT ps.pri_id, ps.supplier_id, ps.price, ps.approval_remark, s.supplier_name
+                     FROM purchase_request_suppliers ps
+                     JOIN suppliers s ON s.supplier_id = ps.supplier_id
+                     WHERE ps.pri_id IN ({$in}) AND ps.is_approved = 1 AND ps.remove = 0
+                     ORDER BY ps.id ASC"
+                );
+                $q->execute(array_keys($priIds));
+                $byPri = [];
+                foreach ($q->fetchAll() as $row) {
+                    $byPri[(int) $row['pri_id']][] = [
+                        'id'     => (int) $row['supplier_id'],
+                        'name'   => (string) $row['supplier_name'],
+                        'price'  => (float) $row['price'],
+                        'remark' => (string) ($row['approval_remark'] ?? ''),
+                    ];
+                }
+                foreach ($items as &$it) {
+                    $quotes = $byPri[$it['pri_id']] ?? [];
+                    $it['suppliers'] = $quotes;
+                    if ($quotes) {
+                        // First approved quote = legacy single-supplier fields
+                        // (header prefill / MRP-style consumers).
+                        $it['supplier_id'] = $quotes[0]['id'];
+                        $it['supplier']    = $quotes[0]['name'];
+                        $it['price']       = $quotes[0]['price'];
+                    }
+                }
+                unset($it);
+            }
+            // Hydrate TIN / address / terms of ALL approved suppliers so the
             // modal header fills instantly (no follow-up fetch).
             $detailIds = [];
             foreach ($items as $it) {
-                if (!empty($it['supplier_id'])) {
-                    $detailIds[$it['supplier_id']] = true;
+                foreach (($it['suppliers'] ?? []) as $sq) {
+                    $detailIds[$sq['id']] = true;
                 }
             }
             if ($detailIds) {
@@ -750,6 +814,13 @@ class PrController {
                     $detail[(int) $d['supplier_id']] = $d;
                 }
                 foreach ($items as &$it) {
+                    foreach ($it['suppliers'] as &$sq) {
+                        $d = $detail[$sq['id']] ?? null;
+                        $sq['tax']     = $d['tax_id_number'] ?? '';
+                        $sq['address'] = $d['address'] ?? '';
+                        $sq['terms']   = $d['credit_term'] ?? '';
+                    }
+                    unset($sq);
                     $d = !empty($it['supplier_id']) ? ($detail[$it['supplier_id']] ?? null) : null;
                     $it['supplier_tax']    = $d['tax_id_number'] ?? '';
                     $it['supplier_address'] = $d['address'] ?? '';

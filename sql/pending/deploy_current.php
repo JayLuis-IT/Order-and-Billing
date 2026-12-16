@@ -924,4 +924,14 @@ $record21->execute(['lot-manual-close-v1']);
 
 // ─── End Phase 21 ───────────────────────────────────────────────────────
 
+echo "\n--- Phase 22: PR supplier approval remark ---\n";
+
+addColumn($pdo, 'purchase_request_suppliers', 'approval_remark', 'VARCHAR(500) NULL DEFAULT NULL', 'is_approved');
+
+$record22 = $pdo->prepare('INSERT INTO schema_migrations (migration_key) VALUES (?)
+    ON DUPLICATE KEY UPDATE applied_at = CURRENT_TIMESTAMP');
+$record22->execute(['pr-supplier-approval-remark-v1']);
+
+// ─── End Phase 22 ───────────────────────────────────────────────────────
+
 echo "\nSchema deployment complete.\n";

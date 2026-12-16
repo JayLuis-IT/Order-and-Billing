@@ -74,29 +74,32 @@
          * Replaces prompt(): resolves to the trimmed input value on confirm,
          * '' is rejected with a toast (mirrors the old "alert + return" guard),
          * and null resolves on cancel.
+         * opts.input   — 'text' (default) or 'textarea'
+         * opts.allowEmpty — true lets confirm return '' (optional fields)
          */
         prompt: function (title, opts) {
             opts = opts || {};
             return Swal.fire(Object.assign(baseOptions(), {
                 icon: opts.icon || 'question',
                 title: String(title == null ? '' : title),
-                input: 'text',
+                input: opts.input || 'text',
                 inputPlaceholder: opts.placeholder || '',
                 inputValue: opts.value || '',
+                inputAttributes: opts.input === 'textarea' ? { rows: 3 } : {},
                 showCancelButton: true,
                 confirmButtonText: opts.confirmText || 'OK',
                 cancelButtonText: opts.cancelText || 'Cancel',
                 allowOutsideClick: false,
                 inputValidator: function (value) {
-                    if (String(opts.value || '') === '' && String(value || '').trim() === '') {
+                    if (!opts.allowEmpty && String(opts.value || '') === '' && String(value || '').trim() === '') {
                         return opts.requiredMessage || 'A value is required.';
                     }
                 }
             })).then(function (r) {
                 if (!r.isConfirmed) return null;
                 var v = String(r.value || '').trim();
-                if (v === '') {
-                    // Empty allowed only when a default was provided; otherwise toast.
+                if (v === '' && !opts.allowEmpty) {
+                    // Empty allowed only when a default/allowEmpty was provided; otherwise toast.
                     Swal.fire({
                         toast: true,
                         position: 'top-end',

@@ -20,7 +20,61 @@ $runs = $mrpRuns;
 require BASE_PATH . 'warehouse/views/mrpApproval/run_section.php';
 ?>
 
-<!-- 2 · Purchasing PO drafts — grouped per source/MRP, one decision for the whole group -->
+<!-- 2 · MRP supplier approvals — procurement assigned the supplier, System Admin confirms it (per-line remark) -->
+<?php $mrpSupplierRuns = $mrpSupplierRuns ?? []; ?>
+<div class="d-flex justify-content-between align-items-center mt-4 mb-2">
+    <p class="fw-bold text-uppercase text-muted mb-0"><i class="bi bi-person-check me-1"></i>MRP Supplier Approvals — System Admin Gate (<?= count($mrpSupplierRuns) ?> run(s))</p>
+</div>
+<div class="card data-card mb-4">
+    <div class="table-responsive">
+        <table class="table table-hover no-source-grouping mb-0">
+            <thead>
+                <tr>
+                    <th>MRP Source</th>
+                    <th>Supplier(s)</th>
+                    <th>Items</th>
+                    <th style="width:300px">Decision</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php if (empty($mrpSupplierRuns)): ?>
+                <tr><td colspan="4" class="text-center text-muted py-4">No MRP sources awaiting supplier approval.</td></tr>
+                <?php else: ?>
+                <?php foreach ($mrpSupplierRuns as $runId => $g): ?>
+                <tr>
+                    <td>
+                        <div class="fw-bold"><code><?= htmlspecialchars($g['mrp_ref']) ?></code></div>
+                        <div class="mt-1"><span class="badge bg-secondary">Run #<?= (int) $runId ?></span></div>
+                    </td>
+                    <td><?= htmlspecialchars(implode(', ', array_unique(array_column($g['lines'], 'supplier_name')))) ?></td>
+                    <td>
+                        <span class="badge bg-info"><?= count($g['lines']) ?> line(s)</span>
+                        <?php foreach (array_slice($g['lines'], 0, 3) as $it): ?>
+                            <div class="small"><code><?= htmlspecialchars($it['item_code']) ?></code> <?= htmlspecialchars($it['item_description']) ?> — <?= formatQty($it['quantity']) ?> <?= htmlspecialchars($it['item_uom'] ?? '') ?></div>
+                        <?php endforeach; ?>
+                        <?php if (count($g['lines']) > 3): ?><div class="small text-muted">+<?= count($g['lines']) - 3 ?> more line(s) — click View</div><?php endif; ?>
+                    </td>
+                    <td>
+                        <?php if (!empty($isApprover)): ?>
+                        <button type="button" class="btn btn-sm btn-outline-info text-nowrap view-mrp-supplier-btn"
+                                data-ref="<?= htmlspecialchars($g['mrp_ref'], ENT_QUOTES) ?>"
+                                data-items='<?= htmlspecialchars(json_encode(array_map(function ($i) { return ['id' => (int) $i['supplier_order_id'], 'supplier' => $i['supplier_name'], 'item' => $i['item_code'], 'desc' => $i['item_description'], 'qty' => $i['quantity'], 'uom' => $i['item_uom'] ?? '']; }, $g['lines'])), ENT_QUOTES, "UTF-8", true) ?>'
+                                title="Review every line, add optional remarks, then approve or reject">
+                            <i class="bi bi-eye"></i> View
+                        </button>
+                        <?php else: ?>
+                        <span class="text-muted small">Awaiting approval</span>
+                        <?php endif; ?>
+                    </td>
+                </tr>
+                <?php endforeach; ?>
+                <?php endif; ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- 3 · Purchasing PO drafts — grouped per source/MRP, one decision for the whole group -->
 <?php
 $poDrafts = $poDrafts ?? [];
 $poGroups = [];
@@ -109,7 +163,7 @@ foreach ($poDrafts as $o) {
     </div>
 </div>
 
-<!-- 3 · Over-receipt requests — grouped per source/MRP, one decision for the whole group -->
+<!-- 4 · Over-receipt requests — grouped per source/MRP, one decision for the whole group -->
 <?php
 $overageRequests = $overageRequests ?? [];
 $overGroups = [];
@@ -179,11 +233,19 @@ foreach ($overageRequests as $ov) {
     </div>
 </div>
 
+<!-- MRP supplier decision form (approve carries per-line sup_remark[<id>] inputs appended at submit) -->
+<form id="mrpSupplierDecisionForm" method="POST" style="display:none">
+    <input type="hidden" name="supplier_order_ids" id="mrpSupIds">
+    <input type="hidden" name="group_ref" id="mrpSupRef">
+    <input type="hidden" name="reject_reason" id="mrpSupReason">
+</form>
+
 <!-- PO draft group decision form -->
 <form id="poGroupDecisionForm" method="POST" style="display:none">
     <input type="hidden" name="supplier_order_ids" id="poGroupId">
     <input type="hidden" name="group_ref" id="poGroupRef">
     <input type="hidden" name="reject_reason" id="poGroupReason">
+    <input type="hidden" name="approve_remark" id="poGroupRemark">
 </form>
 <!-- Over-receipt group decision form -->
 <form id="overageGroupDecisionForm" method="POST" style="display:none">
@@ -197,8 +259,17 @@ function submitPoGroupDecision(ids, groupRef, approve) {
     document.getElementById('poGroupId').value = ids;
     document.getElementById('poGroupRef').value = groupRef;
     if (approve) {
-        Dlg.confirm('Approve ALL ' + ids.split(',').length + ' PO line(s) of ' + groupRef + ' and activate them all for Receiving?').then(function(ok) {
-            if (!ok) return;
+        // Optional remark on approve — stored in the lines' remarks trail
+        // and the audit log (Cancel aborts the approval).
+        Dlg.prompt('Approve ALL ' + ids.split(',').length + ' PO line(s) of ' + groupRef +
+            ' and activate them for Receiving? Add an optional remark below:', {
+            input: 'textarea',
+            allowEmpty: true,
+            placeholder: 'Remark (optional)',
+            confirmText: 'Approve'
+        }).then(function (remark) {
+            if (remark === null) return;   // cancelled
+            document.getElementById('poGroupRemark').value = remark || '';
             form.action = '?controller=admin&action=approvePoGroup';
             form.submit();
         });
@@ -277,6 +348,133 @@ function submitOverageGroupDecision(ids, groupRef, approve) {
         </div>
     </div>
 </div>
+<!-- MRP supplier review modal: every line + its own optional remark -->
+<div class="modal fade" id="mrpSupplierReviewModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-person-check me-2"></i>MRP Supplier Review</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3"><span class="text-muted small">Source:</span> <code id="mrpSupReviewRef" class="fw-bold">-</code></div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0">
+                        <thead>
+                            <tr>
+                                <th>Line</th>
+                                <th>Supplier</th>
+                                <th>Item</th>
+                                <th class="text-end">Qty</th>
+                                <th style="width:34%">Remark <span class="text-muted fw-normal">(optional)</span></th>
+                            </tr>
+                        </thead>
+                        <tbody id="mrpSupplierReviewBody">
+                            <tr><td colspan="5" class="text-muted">No lines.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="form-text">The remark is saved with the line and shown in its approval trail / PO print notes.</div>
+            </div>
+            <div class="modal-footer">
+                <?php if (!empty($isApprover)): ?>
+                <div class="me-auto d-flex gap-1" id="mrpSupReviewActions">
+                    <button type="button" class="btn btn-success btn-sm text-nowrap" id="mrpSupApproveBtn">
+                        <i class="bi bi-check-lg"></i> Approve Supplier(s)
+                    </button>
+                    <button type="button" class="btn btn-outline-danger btn-sm text-nowrap" id="mrpSupRejectBtn">
+                        <i class="bi bi-x-lg"></i> Reject
+                    </button>
+                </div>
+                <?php endif; ?>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    var supModal = null;
+    var supCtx = { ids: '', ref: '-' };
+
+    function fillSupplierReview(btn) {
+        supModal = supModal || new bootstrap.Modal(document.getElementById('mrpSupplierReviewModal'));
+        document.getElementById('mrpSupReviewRef').textContent = btn.dataset.ref || '-';
+        var items = [];
+        try { items = JSON.parse(btn.dataset.items || '[]'); } catch (e) { items = []; }
+        supCtx = {
+            ids: items.map(function(it) { return it.id; }).join(','),
+            ref: btn.dataset.ref || '-'
+        };
+        var body = document.getElementById('mrpSupplierReviewBody');
+        if (!items.length) {
+            body.innerHTML = '<tr><td colspan="5" class="text-muted">No lines.</td></tr>';
+        } else {
+            body.innerHTML = '';
+            items.forEach(function(it) {
+                var tr = document.createElement('tr');
+                tr.innerHTML = '<td></td><td></td><td><code></code> <span></span></td>' +
+                    '<td class="text-end"></td>' +
+                    '<td><input type="text" class="form-control form-control-sm sup-remark" maxlength="500" placeholder="Remark (optional)"></td>';
+                tr.cells[0].textContent = '#' + it.id;
+                tr.cells[1].textContent = it.supplier || '';
+                tr.cells[2].children[0].textContent = it.item || '';
+                tr.cells[2].children[1].textContent = it.desc || '';
+                tr.cells[3].textContent = String(it.qty) + (it.uom ? ' ' + it.uom : '');
+                tr.querySelector('.sup-remark').setAttribute('data-id', String(it.id));
+                body.appendChild(tr);
+            });
+        }
+        supModal.show();
+    }
+    document.querySelectorAll('.view-mrp-supplier-btn').forEach(function(btn) {
+        btn.addEventListener('click', function() { fillSupplierReview(this); });
+    });
+
+    var supApprove = document.getElementById('mrpSupApproveBtn');
+    if (supApprove) {
+        supApprove.addEventListener('click', function() {
+            if (!supCtx.ids) return;
+            var n = supCtx.ids.split(',').length;
+            Dlg.confirm('Approve ALL ' + n + ' line(s) of ' + supCtx.ref +
+                ' (each supplier confirmed, with any remarks below) and let Procurement create the PO?').then(function(ok) {
+                if (!ok) return;
+                var form = document.getElementById('mrpSupplierDecisionForm');
+                form.querySelectorAll('input[name^="sup_remark"]').forEach(function(i) { i.remove(); });
+                document.querySelectorAll('#mrpSupplierReviewBody .sup-remark').forEach(function(inp) {
+                    var v = (inp.value || '').trim();
+                    if (!v) return;
+                    var i = document.createElement('input');
+                    i.type = 'hidden';
+                    i.name = 'sup_remark[' + inp.getAttribute('data-id') + ']';
+                    i.value = v;
+                    form.appendChild(i);
+                });
+                document.getElementById('mrpSupIds').value = supCtx.ids;
+                document.getElementById('mrpSupRef').value = supCtx.ref;
+                form.action = '?controller=admin&action=approveMrpSuppliers';
+                form.submit();
+            });
+        });
+    }
+    var supReject = document.getElementById('mrpSupRejectBtn');
+    if (supReject) {
+        supReject.addEventListener('click', function() {
+            if (!supCtx.ids) return;
+            Dlg.prompt('Reason for rejecting the supplier(s) of ' + supCtx.ref + ' (required):', { requiredMessage: 'A rejection reason is required.' }).then(function(reason) {
+                if (reason === null || reason === '') return;
+                var form = document.getElementById('mrpSupplierDecisionForm');
+                form.querySelectorAll('input[name^="sup_remark"]').forEach(function(i) { i.remove(); });
+                document.getElementById('mrpSupIds').value = supCtx.ids;
+                document.getElementById('mrpSupRef').value = supCtx.ref;
+                document.getElementById('mrpSupReason').value = reason;
+                form.action = '?controller=admin&action=rejectMrpSuppliers';
+                form.submit();
+            });
+        });
+    }
+});
+</script>
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     var modal = null;

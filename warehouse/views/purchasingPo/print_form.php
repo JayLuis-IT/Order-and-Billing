@@ -8,11 +8,23 @@
  *
  * Data: $lines, $first (getPoGroupForPrint), $supplierDetail (supplier
  * master by name), $poNumber, $groupId.
+ *
+ * Split POs (same item across several approved suppliers): the header lists
+ * every supplier instead of only the first, and each line row carries its
+ * supplier name above the description.
  */
-$supplierName = $first['supplier_name'] ?? '';
-$tin     = $supplierDetail['tax_id_number'] ?? '';
-$address = $supplierDetail['address'] ?? '';
-$terms   = $supplierDetail['credit_term'] ?? '';
+$supplierNames = [];
+foreach ($lines as $l) {
+    $n = trim((string) ($l['supplier_name'] ?? ''));
+    if ($n !== '' && !in_array($n, $supplierNames, true)) {
+        $supplierNames[] = $n;
+    }
+}
+$isMultiSupplier = count($supplierNames) > 1;
+$supplierName = $isMultiSupplier ? implode(' / ', $supplierNames) : ($first['supplier_name'] ?? '');
+$tin     = $isMultiSupplier ? '' : ($supplierDetail['tax_id_number'] ?? '');
+$address = $isMultiSupplier ? '' : ($supplierDetail['address'] ?? '');
+$terms   = $isMultiSupplier ? '' : ($supplierDetail['credit_term'] ?? '');
 $orderDate   = !empty($first['order_date']) ? date('m/d/Y', strtotime($first['order_date'])) : '';
 $refValue   = ($first['po_ref'] ?? '') !== '' ? $first['po_ref'] : $poNumber;
 $dateRequired = !empty($first['expected_date']) ? date('m/d/Y', strtotime($first['expected_date'])) : '';
@@ -57,6 +69,7 @@ foreach ($lines as $l) {
     table.data td { padding: 6px 6px; vertical-align: top; }
     table.data td.num { text-align: right; white-space: nowrap; }
     table.data td.c { text-align: center; }
+    table.data td .sup { font-weight: 600; }
     @media print {
         body { background: #fff; }
         .toolbar { display: none; }
@@ -78,7 +91,7 @@ foreach ($lines as $l) {
     <!-- SUPPLIER / VENDOR · TIN · ADDRESS (values only — labels are on the paper) -->
     <div class="zone z-sup">
         <div><?= htmlspecialchars($supplierName) ?></div>
-        <div><?= htmlspecialchars($tin) ?></div>
+        <div><?= $isMultiSupplier ? 'Multiple suppliers — see line items' : htmlspecialchars($tin) ?></div>
         <div class="addr"><?= htmlspecialchars($address) ?></div>
     </div>
 
@@ -99,7 +112,7 @@ foreach ($lines as $l) {
             <tbody>
                 <?php foreach ($lines as $l): ?>
                 <tr>
-                    <td><?= htmlspecialchars($l['item_description']) ?></td>
+                    <td><?php if ($isMultiSupplier): ?><div class="sup"><?= htmlspecialchars($l['supplier_name'] ?? '') ?></div><?php endif; ?><?= htmlspecialchars($l['item_description']) ?></td>
                     <td><?= htmlspecialchars($l['item_code'] ?? '') ?></td>
                     <td class="num"><?= number_format((float) $l['quantity'], 3) ?></td>
                     <td class="c"><?= htmlspecialchars($l['item_uom'] ?? '') ?></td>

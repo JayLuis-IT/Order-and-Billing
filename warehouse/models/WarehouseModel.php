@@ -4407,9 +4407,11 @@ class WarehouseModel extends BaseModel {
     private function purchasingStatusTabSet($tab) {
         switch ((string) $tab) {
             case 'requested':
-                return ['requested'];
+                // supplier_approved = procurement's Create-PO queue.
+                return ['requested', 'supplier_approved'];
             case 'approval':
-                return ['pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval'];
+                return ['pending_whse_approval', 'pending_sysadmin_approval', 'pending_qc_approval', 'pending_admin_approval',
+                        'pending_supplier_approval'];
             case 'active':
                 return ['pending', 'processed', 'partially_received', 'For Inspection'];
             case 'history':
@@ -4541,6 +4543,7 @@ class WarehouseModel extends BaseModel {
     public function getSourcedPoTransactions() {
         $sql = "SELECT so.supplier_order_id, so.po_group_id, so.supplier_name,
                        so.quantity, so.unit_cost, so.mrp_ref, so.source_ref,
+                       so.po_ref,
                        so.status, so.date_created,
                        i.item_code, i.item_description,
                        COALESCE(so.uom,
@@ -4619,6 +4622,37 @@ class WarehouseModel extends BaseModel {
             $byRun[(int) $row['mrp_run_id']][] = $row;
         }
         return $byRun;
+    }
+
+    /**
+     * Latest active supplier price per item: [item_id => [supplier_name => price]].
+     * Feeds the Process MRP Source modal so picking a supplier auto-fills the
+     * row's Unit Cost (item_supplier_prices, newest effective_date wins).
+     */
+    public function getLatestSupplierPricesForItems(array $itemIds): array {
+        $itemIds = array_values(array_unique(array_filter(array_map('intval', $itemIds))));
+        if (!count($itemIds)) {
+            return [];
+        }
+        $placeholders = implode(', ', array_fill(0, count($itemIds), '?'));
+        $stmt = self::getConnection()->prepare(
+            "SELECT p.item_id, s.supplier_name, p.price
+             FROM item_supplier_prices p
+             JOIN suppliers s ON s.supplier_id = p.supplier_id
+             WHERE p.item_id IN ({$placeholders})
+               AND p.remove = 0 AND s.remove = 0
+             ORDER BY p.effective_date DESC, p.id DESC"
+        );
+        $stmt->execute($itemIds);
+        $map = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $iid = (int) $row['item_id'];
+            $name = (string) $row['supplier_name'];
+            if (!isset($map[$iid][$name])) {   // first row per pair = latest
+                $map[$iid][$name] = (float) $row['price'];
+            }
+        }
+        return $map;
     }
 
     public function getPoFullDetails($id) {
@@ -4859,18 +4893,25 @@ class WarehouseModel extends BaseModel {
     }
 
     /**
-     * Manually created multi-line Purchasing PO (cart save). Every line of the
-     * PO shares one po_group_id (the id of the first inserted line) so WHSE
-     * Admin / System Admin decisions can act on the whole group. All lines are
-     * born at pending_whse_approval — the first gate of the manual PO chain.
-     * $header: po_ref, order_date, expected_date, remarks, created_by
+     * Manually created Purchasing PO (cart save / PRF Create PO). Lines are
+     * split into ONE PO GROUP PER SUPPLIER: each supplier's lines share a
+     * po_group_id (the id of that supplier's first line), so every supplier
+     * gets its own PO number (PO-<gid>), its own print sheet and its own
+     * WHSE Admin / System Admin decision. All lines are born at
+     * pending_whse_approval — the first gate of the manual PO chain.
+     * $header: po_ref, order_date, expected_date, remarks, created_by (written to every line)
      * $lines:  [ [supplier_name, item_id, quantity, unit_cost], ... ]
+     * Returns po_group_id = FIRST group (print redirect) + group_ids = all.
      */
     public function createManualPoGroup($header, $lines) {
         $conn = self::getConnection();
+        // One bucket per supplier, first-seen order preserved.
+        $bySupplier = [];
+        foreach ($lines as $line) {
+            $bySupplier[(string) $line['supplier_name']][] = $line;
+        }
         $conn->beginTransaction();
         try {
-            $groupId = null;
             $insert = $conn->prepare(
                 "INSERT INTO supplier_orders
                     (supplier_name, item_id, quantity, uom, unit_cost, order_date, expected_date,
@@ -4879,36 +4920,80 @@ class WarehouseModel extends BaseModel {
                     (:supplier_name, :item_id, :quantity, :uom, :unit_cost, :order_date, :expected_date,
                      :remarks, :po_ref, :source_ref, :created_by, 'pending_whse_approval', NULL, 0, NULL, :po_group_id)"
             );
-            foreach ($lines as $line) {
-                $uomStmt = $conn->prepare("SELECT item_uom FROM items WHERE item_id = ?");
-                $uomStmt->execute([$line['item_id']]);
-                $uom = $uomStmt->fetchColumn() ?: null;
-                $insert->execute([
-                    'supplier_name' => $line['supplier_name'],
-                    'item_id' => $line['item_id'],
-                    'quantity' => $line['quantity'],
-                    'uom' => $uom,
-                    'unit_cost' => $line['unit_cost'],
-                    'order_date' => $header['order_date'] ?? null,
-                    'expected_date' => $header['expected_date'] ?? null,
-                    'remarks' => $header['remarks'] ?? null,
-                    'po_ref' => $header['po_ref'] ?? null,
-                    'source_ref' => $header['source_ref'] ?? null,
-                    'created_by' => $header['created_by'],
-                    'po_group_id' => $groupId,
-                ]);
-                if ($groupId === null) {
-                    $groupId = (int) $conn->lastInsertId();
-                    $conn->prepare("UPDATE supplier_orders SET po_group_id = ? WHERE supplier_order_id = ?")
-                        ->execute([$groupId, $groupId]);
+            $uomStmt = $conn->prepare("SELECT item_uom FROM items WHERE item_id = ?");
+            $selfGroup = $conn->prepare(
+                "UPDATE supplier_orders SET po_group_id = ? WHERE supplier_order_id = ?"
+            );
+            $groupIds = [];
+            foreach ($bySupplier as $supplierLines) {
+                $groupId = null;
+                foreach ($supplierLines as $line) {
+                    $uomStmt->execute([$line['item_id']]);
+                    $uom = $uomStmt->fetchColumn() ?: null;
+                    $insert->execute([
+                        'supplier_name' => $line['supplier_name'],
+                        'item_id'      => $line['item_id'],
+                        'quantity'     => $line['quantity'],
+                        'uom'          => $uom,
+                        'unit_cost'    => $line['unit_cost'],
+                        'order_date'   => $header['order_date'] ?? null,
+                        'expected_date'=> $header['expected_date'] ?? null,
+                        'remarks'      => $header['remarks'] ?? null,
+                        'po_ref'       => $header['po_ref'] ?? null,
+                        'source_ref'   => $header['source_ref'] ?? null,
+                        'created_by'   => $header['created_by'],
+                        'po_group_id'  => $groupId,   // null on this group's FIRST line
+                    ]);
+                    if ($groupId === null) {
+                        $groupId = (int) $conn->lastInsertId();
+                        $selfGroup->execute([$groupId, $groupId]);
+                    }
                 }
+                $groupIds[] = $groupId;
             }
             $conn->commit();
-            return ['po_group_id' => $groupId, 'line_count' => count($lines)];
+            return [
+                'po_group_id' => $groupIds[0] ?? null,
+                'group_ids'   => $groupIds,
+                'line_count'  => count($lines),
+            ];
         } catch (\Exception $e) {
             $conn->rollBack();
             throw $e;
         }
+    }
+
+    /**
+     * Distinct WHSE-pending PO groups among the given line ids:
+     * [po_group_id => representative line id] (first line seen per group).
+     * Born MRP requisitions (po_group_id NULL) are excluded — they use the
+     * MRP run approval gate, not the PO draft gate. Feeds the MRP Source
+     * View modal's "Approve All" (one decision per supplier group).
+     */
+    public function getPendingPoGroupsForLines(array $lineIds): array {
+        $lineIds = array_values(array_unique(array_filter(array_map('intval', $lineIds))));
+        if (!count($lineIds)) {
+            return [];
+        }
+        $placeholders = implode(', ', array_fill(0, count($lineIds), '?'));
+        $stmt = self::getConnection()->prepare(
+            "SELECT supplier_order_id, po_group_id
+             FROM supplier_orders
+             WHERE supplier_order_id IN ({$placeholders})
+               AND `remove` = 0
+               AND status = 'pending_whse_approval'
+               AND po_group_id IS NOT NULL
+             ORDER BY supplier_order_id ASC"
+        );
+        $stmt->execute($lineIds);
+        $groups = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $gid = (int) $row['po_group_id'];
+            if (!isset($groups[$gid])) {
+                $groups[$gid] = (int) $row['supplier_order_id'];
+            }
+        }
+        return $groups;
     }
 
     /**
@@ -5092,57 +5177,329 @@ class WarehouseModel extends BaseModel {
      * 'requested' gets its supplier/qty/cost plus the shared header
      * (dates + one PO REF) and enters the PO approval chain at the WHSE gate:
      *   pending_whse_approval (WHSE Admin) → pending_admin_approval (System Admin)
-     * The processed lines become one manual-style group (po_group_id = first
-     * line) — the discriminator that tells them apart from born requisition
-     * rows still awaiting the run's own WHSE gate (those have po_group_id NULL).
-     * $header: order_date, expected_date, po_ref
+     * A requested line may be SPLIT across suppliers: its first entry updates
+     * the original row, extra entries for the same id INSERT cloned rows.
+     * All touched rows are then grouped ONE po_group_id PER SUPPLIER
+     * (first-seen row id wins — a single-supplier source keeps the same
+     * first-line group as before), so each supplier gets its own PO number,
+     * print sheet and WHSE decision. po_group_id also stays the discriminator
+     * vs. born requisition rows still awaiting the run's own WHSE gate
+     * (those have po_group_id NULL).
+     * Flow step "procurement assigns supplier": rows land at
+     * pending_supplier_approval (System Admin approves the supplier next) —
+     * the WHSE Admin PO gate is skipped for MRP; dates/PO REF are collected
+     * later, at Create PO time.
      * $lines:  [ [supplier_order_id, supplier_name, quantity, unit_cost], ... ]
-     * Returns the number of lines moved; throws when nothing was processed.
+     *          (duplicate supplier_order_id entries = splits of that line)
+     * Qty rule: a line's rows may total MORE than the requested qty
+     * (over-ordering allowed) but never LESS — the split rows are summed and
+     * checked against the original requested quantity before committing.
+     * Returns ['moved' => n, 'group_ids' => [...]]; throws when nothing was processed.
      */
-    public function processMrpPoGroup($runId, $header, $lines) {
+    public function processMrpPoGroup($runId, $lines) {
         $conn = self::getConnection();
         $conn->beginTransaction();
         try {
-            $moved = 0;
-            $groupId = null;
+            // Original requested rows for every submitted line id (clone source).
+            $ids = [];
+            foreach ($lines as $line) {
+                $ids[(int) $line['supplier_order_id']] = true;
+            }
+            if (!$ids) {
+                throw new \RuntimeException('No lines from this MRP source are still awaiting processing — refresh and try again.');
+            }
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            $origStmt = $conn->prepare(
+                "SELECT so.supplier_order_id, so.item_id, so.uom, so.quantity,
+                        so.mrp_run_id, so.mrp_ref, so.source_ref,
+                        so.created_by, so.remarks, so.po_id, i.item_code
+                 FROM supplier_orders so
+                 LEFT JOIN items i ON i.item_id = so.item_id
+                 WHERE so.supplier_order_id IN ({$ph})
+                   AND so.mrp_run_id = ? AND so.status = 'requested' AND so.`remove` = 0"
+            );
+            $params = array_keys($ids);
+            $params[] = (int) $runId;
+            $origStmt->execute($params);
+            $orig = [];
+            foreach ($origStmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                $orig[(int) $r['supplier_order_id']] = $r;
+            }
+            if (!$orig) {
+                throw new \RuntimeException('No lines from this MRP source are still awaiting processing — refresh and try again.');
+            }
+
             $upd = $conn->prepare(
                 "UPDATE supplier_orders
                  SET supplier_name = :supplier_name,
                      quantity = :quantity,
                      unit_cost = :unit_cost,
-                     order_date = :order_date,
-                     expected_date = :expected_date,
-                     po_ref = :po_ref,
-                     status = 'pending_whse_approval',
-                     po_group_id = COALESCE(po_group_id, :group_id),
+                     status = 'pending_supplier_approval',
                      last_update = NOW()
                  WHERE supplier_order_id = :id
                    AND mrp_run_id = :run_id
                    AND status = 'requested'
                    AND `remove` = 0"
             );
+            $clone = $conn->prepare(
+                "INSERT INTO supplier_orders
+                    (supplier_name, item_id, quantity, uom, unit_cost,
+                     remarks, po_ref, source_ref, created_by, status, received_qty, po_id,
+                     mrp_run_id, mrp_ref, po_group_id, remove)
+                 VALUES
+                    (:supplier_name, :item_id, :quantity, :uom, :unit_cost,
+                     :remarks, NULL, :source_ref, :created_by, 'pending_supplier_approval', 0, :po_id,
+                     :mrp_run_id, :mrp_ref, NULL, 0)"
+            );
+
+            $moved = 0;
+            $updated = [];                 // original ids already updated
+            $touchedBySupplier = [];       // supplier_name => [row ids, first-seen order]
+            $qtyByLine = [];               // requested line id => summed ordered qty
             foreach ($lines as $line) {
-                if ($groupId === null) {
-                    $groupId = (int) $line['supplier_order_id'];
+                $id = (int) $line['supplier_order_id'];
+                if (!isset($orig[$id])) continue;   // not a requested line of this run
+                $supplier = trim((string) ($line['supplier_name'] ?? ''));
+                if ($supplier === '' || (float) $line['quantity'] <= 0) {
+                    throw new \RuntimeException('Every line needs a supplier and a quantity greater than zero.');
                 }
-                $upd->execute([
-                    'supplier_name' => $line['supplier_name'],
-                    'quantity' => $line['quantity'],
-                    'unit_cost' => $line['unit_cost'],
-                    'order_date' => $header['order_date'] ?? null,
-                    'expected_date' => $header['expected_date'] ?? null,
-                    'po_ref' => $header['po_ref'] ?? null,
-                    'group_id' => $groupId,
-                    'id' => (int) $line['supplier_order_id'],
-                    'run_id' => (int) $runId,
-                ]);
-                $moved += $upd->rowCount();
+                $qtyByLine[$id] = ($qtyByLine[$id] ?? 0) + (float) $line['quantity'];
+                if (!isset($updated[$id])) {
+                    $upd->execute([
+                        'supplier_name' => $supplier,
+                        'quantity'      => $line['quantity'],
+                        'unit_cost'     => $line['unit_cost'],
+                        'id'            => $id,
+                        'run_id'        => (int) $runId,
+                    ]);
+                    if ($upd->rowCount() === 0) {
+                        throw new \RuntimeException('A line from this MRP source was just processed — refresh and try again.');
+                    }
+                    $updated[$id] = true;
+                    $rowId = $id;
+                } else {
+                    // Split of an already-updated line → cloned PO draft row.
+                    $o = $orig[$id];
+                    $clone->execute([
+                        'supplier_name' => $supplier,
+                        'item_id'       => $o['item_id'],
+                        'quantity'      => $line['quantity'],
+                        'uom'           => $o['uom'],
+                        'unit_cost'     => $line['unit_cost'],
+                        'remarks'       => $o['remarks'],
+                        'source_ref'    => $o['source_ref'],
+                        'created_by'    => $o['created_by'],
+                        'po_id'         => $o['po_id'],
+                        'mrp_run_id'    => $o['mrp_run_id'],
+                        'mrp_ref'       => $o['mrp_ref'],
+                    ]);
+                    $rowId = (int) $conn->lastInsertId();
+                }
+                $touchedBySupplier[$supplier][] = $rowId;
+                $moved++;
             }
             if (!$moved) {
                 throw new \RuntimeException('No lines from this MRP source are still awaiting processing — refresh and try again.');
             }
+
+            // Over-ordering is fine, under-ordering is not: a line's rows
+            // (splits counted together) must total at least the requested qty.
+            foreach ($qtyByLine as $id => $sum) {
+                $want = (float) $orig[$id]['quantity'];
+                if ($sum < $want - 1e-6) {
+                    $label = $orig[$id]['item_code'] ?? ('line ' . $id);
+                    throw new \RuntimeException(
+                        $label . ': ordered ' . (0 + round($sum, 4)) . ' is below the requested '
+                        . (0 + round($want, 4)) . ' — you may order more, never less.'
+                    );
+                }
+            }
+
+            // One po_group_id per supplier — first-seen row id becomes the
+            // group (and the PO number PO-<gid>).
+            $setGroup = $conn->prepare(
+                "UPDATE supplier_orders SET po_group_id = :gid, last_update = NOW()
+                 WHERE supplier_order_id = :id"
+            );
+            $groupIds = [];
+            foreach ($touchedBySupplier as $rowIds) {
+                $gid = (int) $rowIds[0];
+                foreach ($rowIds as $rid) {
+                    $setGroup->execute(['gid' => $gid, 'id' => (int) $rid]);
+                }
+                $groupIds[] = $gid;
+            }
+
+            $conn->commit();
+            return ['moved' => $moved, 'group_ids' => $groupIds];
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * System Admin supplier-approval queue: MRP lines whose supplier was
+     * assigned by procurement but not yet approved, grouped per run.
+     * Returns [mrp_run_id => ['mrp_ref' => …, 'lines' => [row, …]]].
+     */
+    public function getMrpSupplierApprovalRuns(): array {
+        $stmt = self::getConnection()->query(
+            "SELECT so.supplier_order_id, so.mrp_run_id, so.mrp_ref, so.supplier_name,
+                    so.quantity, so.unit_cost, so.po_group_id, so.date_created,
+                    i.item_code, i.item_description,
+                    COALESCE(so.uom, i.item_uom) AS item_uom
+             FROM supplier_orders so
+             JOIN items i ON i.item_id = so.item_id
+             WHERE so.`remove` = 0 AND so.status = 'pending_supplier_approval'
+             ORDER BY so.mrp_run_id ASC, so.supplier_order_id ASC"
+        );
+        $byRun = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $runId = (int) $row['mrp_run_id'];
+            if (!isset($byRun[$runId])) {
+                $byRun[$runId] = [
+                    'mrp_ref' => (string) ($row['mrp_ref'] ?? ('MRP run #' . $runId)),
+                    'lines'   => [],
+                ];
+            }
+            $byRun[$runId]['lines'][] = $row;
+        }
+        return $byRun;
+    }
+
+    /**
+     * System Admin approves the assigned supplier(s) of a whole MRP source —
+     * one transaction, per-line optional remark appended to the remarks
+     * trail. Returns the number of lines moved to supplier_approved.
+     * $remarks: [line id => remark text] (only lines present are remarked).
+     */
+    public function approveMrpSupplierApproval(array $lineIds, array $remarks, string $approverLabel): int {
+        $lineIds = array_values(array_unique(array_filter(array_map('intval', $lineIds))));
+        if (!count($lineIds)) {
+            throw new \RuntimeException('This MRP source has no lines to approve.');
+        }
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'supplier_approved', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note)
+                 WHERE supplier_order_id = :id
+                   AND status = 'pending_supplier_approval'
+                   AND `remove` = 0"
+            );
+            $moved = 0;
+            foreach ($lineIds as $id) {
+                $remark = mb_substr(trim(strip_tags((string) ($remarks[$id] ?? ($remarks[(string) $id] ?? '')))), 0, 500);
+                $note = '[Supplier Approval] approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                    . ($remark !== '' ? ' — Remark: ' . $remark : '');
+                $upd->execute(['note' => $note, 'id' => $id]);
+                $moved += $upd->rowCount();
+            }
+            if (!$moved) {
+                throw new \RuntimeException('No lines are awaiting supplier approval — refresh and try again.');
+            }
             $conn->commit();
             return $moved;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /** System Admin rejects the assigned supplier(s) of an MRP source —
+     *  every listed line is cancelled with the reason (trail append). */
+    public function rejectMrpSupplierApproval(array $lineIds, string $reason, string $approverLabel): int {
+        $lineIds = array_values(array_unique(array_filter(array_map('intval', $lineIds))));
+        if (!count($lineIds)) {
+            throw new \RuntimeException('This MRP source has no lines to reject.');
+        }
+        if (trim($reason) === '') {
+            throw new \RuntimeException('A rejection reason is required.');
+        }
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'cancelled', last_update = NOW(),
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note)
+                 WHERE supplier_order_id = :id
+                   AND status = 'pending_supplier_approval'
+                   AND `remove` = 0"
+            );
+            $note = '[Supplier Approval] rejected by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                . ' — Reason: ' . trim($reason);
+            $moved = 0;
+            foreach ($lineIds as $id) {
+                $upd->execute(['note' => $note, 'id' => $id]);
+                $moved += $upd->rowCount();
+            }
+            if (!$moved) {
+                throw new \RuntimeException('No lines are awaiting supplier approval — refresh and try again.');
+            }
+            $conn->commit();
+            return $moved;
+        } catch (\Exception $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Procurement's Create PO step: the supplier-approved lines of the run
+     * become Active POs ('pending') with the shared dates + PO REF. Groups
+     * (po_group_id, one per supplier) were stamped at Process time, so each
+     * supplier's PO prints/behaves independently. No further approval — the
+     * supplier approval WAS the control gate.
+     * Returns ['moved' => n, 'group_ids' => [...]].
+     */
+    public function createMrpGroupPo(int $runId, array $header): array {
+        $conn = self::getConnection();
+        $conn->beginTransaction();
+        try {
+            // Groups about to be activated (before the status flip).
+            $gStmt = $conn->prepare(
+                "SELECT DISTINCT po_group_id FROM supplier_orders
+                 WHERE mrp_run_id = :run AND status = 'supplier_approved'
+                   AND po_group_id IS NOT NULL AND `remove` = 0"
+            );
+            $gStmt->execute(['run' => $runId]);
+            $groupIds = array_map('intval', $gStmt->fetchAll(\PDO::FETCH_COLUMN));
+            if (!$groupIds) {
+                throw new \RuntimeException('No supplier-approved lines on this MRP source — the System Admin must approve the supplier(s) first.');
+            }
+
+            $note = '[PO Created] by Procurement on ' . date('Y-m-d H:i')
+                . (($header['po_ref'] ?? '') !== '' ? ' — PO REF: ' . $header['po_ref'] : '');
+            $upd = $conn->prepare(
+                "UPDATE supplier_orders
+                 SET status = 'pending',
+                     order_date = :order_date,
+                     expected_date = :expected_date,
+                     po_ref = :po_ref,
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note),
+                     last_update = NOW()
+                 WHERE mrp_run_id = :run
+                   AND status = 'supplier_approved'
+                   AND po_group_id IS NOT NULL
+                   AND `remove` = 0"
+            );
+            $upd->execute([
+                'order_date'    => $header['order_date'] ?? null,
+                'expected_date' => $header['expected_date'] ?? null,
+                'po_ref'        => $header['po_ref'] ?? null,
+                'note'          => $note,
+                'run'           => $runId,
+            ]);
+            $moved = $upd->rowCount();
+            if (!$moved) {
+                throw new \RuntimeException('No lines could be activated — refresh and try again.');
+            }
+            $conn->commit();
+            return ['moved' => $moved, 'group_ids' => $groupIds];
         } catch (\Exception $e) {
             $conn->rollBack();
             throw $e;
@@ -5362,12 +5719,13 @@ class WarehouseModel extends BaseModel {
     public function getAdminApprovalsCount() {
         $conn = self::getConnection();
         $count = 0;
-        foreach ([
-            "SELECT COUNT(DISTINCT mrp_run_id) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_sysadmin_approval' AND mrp_run_id IS NOT NULL",
-            "SELECT COUNT(*) FROM mrp_runs WHERE approval_status = 'pending_sysadmin_approval'",
-            "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_admin_approval'",
-            "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND overage_request_status = 'pending'",
-        ] as $sql) {
+          foreach ([
+              "SELECT COUNT(DISTINCT mrp_run_id) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_sysadmin_approval' AND mrp_run_id IS NOT NULL",
+              "SELECT COUNT(DISTINCT mrp_run_id) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_supplier_approval' AND mrp_run_id IS NOT NULL",
+              "SELECT COUNT(*) FROM mrp_runs WHERE approval_status = 'pending_sysadmin_approval'",
+              "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND status = 'pending_admin_approval'",
+              "SELECT COUNT(*) FROM supplier_orders WHERE `remove` = 0 AND overage_request_status = 'pending'",
+          ] as $sql) {
             $count += (int) $conn->query($sql)->fetchColumn();
         }
         return $count;
@@ -5968,8 +6326,9 @@ class WarehouseModel extends BaseModel {
     // (no Warehouse Admin step here) — flips it to the Active 'pending' status
     // that Receiving works from.
 
-    /** System Admin approval of a processed PO draft. Returns the order info. */
-    public function approvePurchaseOrderDraft($id, $approverLabel) {
+    /** System Admin approval of a processed PO draft. Optional $remark is
+     *  appended to the remarks trail after the approver note. Returns the status. */
+    public function approvePurchaseOrderDraft($id, $approverLabel, $remark = '') {
         $conn = self::getConnection();
         $conn->beginTransaction();
         try {
@@ -5984,13 +6343,14 @@ class WarehouseModel extends BaseModel {
                 throw new \RuntimeException('This PO is not awaiting System Admin approval (current status: '
                     . ($row['status'] ?: 'unknown') . '). Refresh and try again.');
             }
+            $note = '[Approval] PO draft approved by ' . $approverLabel . ' on ' . date('Y-m-d H:i')
+                . ($remark !== '' ? ' — Remark: ' . $remark : '');
             $conn->prepare(
                 "UPDATE supplier_orders
                  SET status = 'pending', last_update = NOW(),
-                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END,
-                                      ' [Approval] PO draft approved by ', :approver, ' on ', NOW())
+                     remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note)
                  WHERE supplier_order_id = :id"
-            )->execute(['id' => $id, 'approver' => $approverLabel]);
+            )->execute(['id' => $id, 'note' => $note]);
             $conn->commit();
             return 'pending';
         } catch (\Exception $e) {
@@ -7280,8 +7640,10 @@ class WarehouseModel extends BaseModel {
             'pending_whse_approval'     => ['label' => 'For Approval (WHSE Admin)',        'badge' => 'bg-warning text-dark',        'p' => 0],
             'pending_sysadmin_approval' => ['label' => 'For Approval (System Admin)',      'badge' => 'bg-info text-dark',           'p' => 0],
             'pending_qc_approval'       => ['label' => 'For Approval (QC Admin)',          'badge' => 'bg-primary',                  'p' => 0],
+            'pending_supplier_approval' => ['label' => 'For Approval (SysAdmin · Supplier)','badge' => 'bg-warning text-dark',        'p' => 0],
             'pending_admin_approval'    => ['label' => 'For Approval (Admin · PO Draft)',  'badge' => 'bg-info text-dark',           'p' => 1],
             'requested'                 => ['label' => 'Approved — In Procurement (Req.)', 'badge' => 'bg-success',                  'p' => 2],
+            'supplier_approved'         => ['label' => 'Approved — Create PO',             'badge' => 'bg-success',                  'p' => 2],
             'pending'                   => ['label' => 'Approved — Active PO',             'badge' => 'bg-primary',                  'p' => 3],
             'processed'                 => ['label' => 'Approved — Active PO',             'badge' => 'bg-primary',                  'p' => 3],
             'partially_received'        => ['label' => 'Approved — Partially Received',    'badge' => 'bg-secondary',                'p' => 4],
