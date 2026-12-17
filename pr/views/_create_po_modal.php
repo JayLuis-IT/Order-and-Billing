@@ -326,8 +326,10 @@ document.addEventListener('DOMContentLoaded', function() {
                     uom: it.uom || '',
                     prfQty: null,
                     suppliers: [],
-                    supplierId: null,
-                    supplierName: headerSupplier,
+                    // Supplier-approved MRP lines carry their own approved
+                    // supplier; zero-lacking runs fall back to the header one.
+                    supplierId: it.supplier_id || null,
+                    supplierName: it.supplier || headerSupplier,
                     price: (idx in prevMrpPrice) ? prevMrpPrice[idx] : (hasPrice ? Number(it.price) : null),
                     qty: Number(it.qty) || 0
                 });
@@ -335,6 +337,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
         renderLines();
         if (isPrf) updatePrfHeader();
+        else updateMrpHeader();
         recalc();
     }
 
@@ -359,12 +362,39 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('cpAddress').value = (sup && sup.address) || '';
             document.getElementById('cpTerms').value = (sup && sup.terms) || '';
             supplierNote.textContent = 'Suppliers come from each item\u2019s approved quote.';
+            if (optExists) fillSupplierDisplay();   // same dataset + supplierInfo refresh as a manual pick
         } else {
             supplierSel.value = '';
             clearSupplierDisplay();
             supplierNote.textContent = ids.length > 1
                 ? 'Split PO — ' + ids.length + ' suppliers (see the Supplier column in line items).'
                 : 'Suppliers come from each item\u2019s approved quote.';
+        }
+    }
+
+    // MRP header (Supplier / TIN / Address / Terms): supplier-approved runs
+    // lock the header select — fill it from the lines' approved supplier(s).
+    //   1 distinct supplier → select it + fetch its details (TIN/Address/Terms)
+    //   several             → blank + split note (each line shows its supplier)
+    //   none (zero-lacking) → untouched; manual header-supplier mode applies
+    function updateMrpHeader() {
+        if (typeSel.value !== 'mrp') return;
+        const ids = [];
+        linesState.forEach(function(l) {
+            if (l.supplierId !== null && l.supplierId !== undefined && ids.indexOf(l.supplierId) === -1) ids.push(l.supplierId);
+        });
+        if (ids.length === 1) {
+            const sid = ids[0];
+            const optExists = [...supplierSel.options].some(function(o) { return Number(o.value) === Number(sid); });
+            if (optExists) {
+                supplierSel.value = String(sid);
+                fillSupplierDisplay();   // dataset fill + supplierInfo refresh
+            }
+            supplierNote.textContent = 'Suppliers were approved by the System Admin — shown per line.';
+        } else if (ids.length > 1) {
+            supplierSel.value = '';
+            clearSupplierDisplay();
+            supplierNote.textContent = 'Split PO — ' + ids.length + ' suppliers (see the Supplier column in line items).';
         }
     }
 
@@ -570,14 +600,23 @@ document.addEventListener('DOMContentLoaded', function() {
             .catch(function() { Dlg.alert('Failed to load items.'); });
     });
 
-    // PRF: header supplier follows the source's approved quotes (per-line on the table).
-    // MRP: header supplier is manual and required (runs carry no supplier).
+    // PRF: header supplier follows the source's approved quotes (per-line on
+    // the table). MRP whose lines already carry their System-Admin-approved
+    // supplier: same lock, each line shows its own supplier. Zero-lacking MRP
+    // (no approved lines): header supplier stays manual and required.
     function resetSupplierMode() {
         const isPrf = typeSel.value === 'prf';
-        supplierSel.disabled = isPrf;
-        supplierNote.classList.toggle('d-none', !isPrf);
-        if (isPrf) {
+        const mrpApproved = !isPrf && typeSel.value === 'mrp'
+            && sourceItems.length > 0
+            && sourceItems.every(function(l) { return !!l.supplier; });
+        const lock = isPrf || mrpApproved;
+        supplierSel.disabled = lock;
+        supplierNote.classList.toggle('d-none', !lock);
+        if (lock) {
             supplierSel.value = '';
+            supplierNote.textContent = mrpApproved
+                ? 'Suppliers were approved by the System Admin — shown per line.'
+                : 'Suppliers come from each item\u2019s approved quote.';
         }
     }
 
@@ -607,7 +646,7 @@ document.addEventListener('DOMContentLoaded', function() {
             Dlg.alert('Select a source.');
             return;
         }
-        if (typeSel.value === 'mrp' && !supplierSel.value) {
+        if (typeSel.value === 'mrp' && !supplierSel.disabled && !supplierSel.value) {
             e.preventDefault();
             Dlg.alert('Select a supplier for this MRP PO.');
             return;
@@ -680,5 +719,45 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('cpSourceRef').value = (srcOpt && srcOpt.dataset && srcOpt.dataset.code) || '';
         linesInput.value = JSON.stringify(lines);
     });
+
+    // ── Deep link: ?controller=pr&action=procurement&create_po=1
+    //              &source_type=mrp&source_id=N ─────────────────────────────
+    // Auto-opens this modal with Source Type + Source preselected (the MRP
+    // Request page's "Create PO (N)" button links here). Registered after the
+    // modal's own show-reset listener (registration order), then waits for
+    // the async source list before selecting the source; the params are
+    // stripped from the URL so a refresh does not reopen the modal.
+    (function () {
+        var params;
+        try { params = new URLSearchParams(window.location.search); } catch (e) { return; }
+        if (params.get('create_po') !== '1') return;
+        var type = params.get('source_type');
+        var sourceId = params.get('source_id') || '';
+        if ((type !== 'prf' && type !== 'mrp') || !/^\d+$/.test(sourceId)) return;
+        var url = new URL(window.location.href);
+        url.searchParams.delete('create_po');
+        url.searchParams.delete('source_type');
+        url.searchParams.delete('source_id');
+        window.history.replaceState({}, '', url.toString());
+        modal.addEventListener('show.bs.modal', function onDeepShow() {
+            modal.removeEventListener('show.bs.modal', onDeepShow);
+            typeSel.value = type;
+            typeSel.dispatchEvent(new Event('change'));
+            var tries = 0;
+            var timer = setInterval(function () {
+                tries++;
+                var opt = sourceSel.querySelector('option[value="' + sourceId + '"]');
+                if (opt) {
+                    clearInterval(timer);
+                    if (sourceSel.disabled) return;   // user switched type meanwhile
+                    sourceSel.value = sourceId;
+                    sourceSel.dispatchEvent(new Event('change'));
+                } else if (tries > 120) {
+                    clearInterval(timer);             // source not offered (e.g. already ordered)
+                }
+            }, 50);
+        });
+        bootstrap.Modal.getOrCreateInstance(modal).show();
+    })();
 });
 </script>
