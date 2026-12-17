@@ -7,7 +7,7 @@
             <select name="bom_id" class="form-select" style="min-width:340px" required id="calcBomSelect">
                 <option value="">— Choose a BOM —</option>
                 <?php foreach ($boms as $b): ?>
-                <option value="<?= $b['id'] ?>" data-item-type="<?= htmlspecialchars($b['fg_item_type'] ?? 'FG') ?>" data-item-uom="<?= htmlspecialchars($b['fg_item_uom'] ?? '') ?>" <?= ($selectedBomId == $b['id']) ? 'selected' : '' ?>>
+                <option value="<?= $b['id'] ?>" data-item-type="<?= htmlspecialchars($b['fg_item_type'] ?? 'FG') ?>" data-item-uom="<?= htmlspecialchars($b['fg_item_uom'] ?? '') ?>" data-std-qty="<?= htmlspecialchars($b['standard_batch_qty'] ?? '') ?>" <?= ($selectedBomId == $b['id']) ? 'selected' : '' ?>>
                     <?= htmlspecialchars(($b['bom_code'] ?? 'BOM') . ' — ' . $b['fg_name'] . ' (' . $b['fg_code'] . ')') ?>
                 </option>
                 <?php endforeach; ?>
@@ -23,6 +23,14 @@
             <i class="bi bi-calculator me-1"></i>Calculate
         </button>
     </form>
+</div>
+
+<!-- Shown when the selected BOM has no standard batch qty -->
+<!-- NOTE: no data-bs-dismiss — Bootstrap's alert dismiss DELETES the node
+     from the DOM, which would stop the notice from ever re-appearing. -->
+<div class="alert alert-warning mb-3 d-none" id="noStdQtyNotice" role="alert">
+    <i class="bi bi-exclamation-triangle me-1"></i>
+    This BOM has no standard batch qty set. Enter a target quantity manually or set one in the BOM.
 </div>
 
 <?php if ($didCalculate && $calcHeader): ?>
@@ -114,6 +122,7 @@
 document.addEventListener('DOMContentLoaded', function () {
     var bomSelect = document.getElementById('calcBomSelect');
     var labelText = document.getElementById('targetQtyLabelText');
+    var qtyInput = document.querySelector('input[name="target_qty"]');
     if (!bomSelect || !labelText) return;
 
     function applyLabel() {
@@ -125,7 +134,40 @@ document.addEventListener('DOMContentLoaded', function () {
             : 'Target Qty';
     }
 
-    bomSelect.addEventListener('change', applyLabel);
+    // Keep the target qty in sync with the selected BOM's standard batch qty
+    // (empty if the BOM has none). Switching BOMs always replaces the value;
+    // on first load only an empty field is prefilled.
+    function stdQtyOfSelected() {
+        var opt = bomSelect.options[bomSelect.selectedIndex] || null;
+        return (opt && bomSelect.value) ? (opt.getAttribute('data-std-qty') || '') : '';
+    }
+
+    function applyStdQty() {
+        if (qtyInput) qtyInput.value = stdQtyOfSelected();
+    }
+
+    var noStdNotice = document.getElementById('noStdQtyNotice');
+
+    // Toggle the "no standard qty" notification for the selected BOM.
+    function applyStdNotice() {
+        if (!noStdNotice) return;
+        var opt = bomSelect.options[bomSelect.selectedIndex] || null;
+        var selected = !!(opt && bomSelect.value);
+        var std = selected ? (opt.getAttribute('data-std-qty') || '') : '';
+        noStdNotice.classList.add('d-none');
+        if (selected && std === '') {
+            noStdNotice.classList.remove('d-none');
+        }
+    }
+
+    bomSelect.addEventListener('change', function () {
+        applyStdQty();
+        applyStdNotice();
+        applyLabel();
+    });
+    // First load: prefill only when empty (GET target_qty wins).
+    if (qtyInput && qtyInput.value === '') applyStdQty();
+    applyStdNotice();
     applyLabel();
 });
 </script>
