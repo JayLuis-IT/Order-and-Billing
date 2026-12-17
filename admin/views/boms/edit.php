@@ -115,7 +115,7 @@ if (!function_exists('formatBomValue')) {
                             <td><?= htmlspecialchars($bi['rm_name']) ?></td>
                             <td><code><?= htmlspecialchars($bi['rm_code']) ?></code></td>
                             <td><?= htmlspecialchars(($bi['uom'] ?? '') !== '' ? $bi['uom'] : $bi['rm_uom']) ?></td>
-                            <td><?= formatBomValue($bi['dosage_rate']) ?><?= ($bi['item_type'] ?? '') === 'RM' ? '%' : '' ?></td>
+                            <td><?= formatBomValue($bi['dosage_rate']) ?><?= in_array(($bi['item_type'] ?? ''), ['RM', 'SFG']) ? '%' : '' ?></td>
                             <td><?= formatBomValue($bi['wastage_allowance_pct']) ?>%</td>
                             <td>
                                 <button class="btn btn-sm btn-primary edit-bom-item"

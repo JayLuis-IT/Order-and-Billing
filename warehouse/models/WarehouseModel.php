@@ -4211,13 +4211,13 @@ class WarehouseModel extends BaseModel {
         if (empty($ingredient_item_ids)) return [];
         $placeholders = implode(',', array_fill(0, count($ingredient_item_ids), '?'));
         // Legacy BOMs: (qty / batch_qty) * dosage * wastage
-        // New BOMs:    RM Ã¢â€ â€™ (qty * fill_volume / divisor) * dosage% ; others Ã¢â€ â€™ qty * dosage ; both * wastage
+        // New BOMs:    RM/SFG Ã¢â€ â€™ (qty * fill_volume / divisor) * dosage% ; others Ã¢â€ â€™ qty * dosage ; both * wastage
         $sql = "SELECT bi.item_id AS component_item_id,
                        SUM(
                            CASE
                                WHEN b.is_legacy_formula = 1 THEN
                                    (poi.quantity / b.batch_qty) * bi.dosage_rate
-                               WHEN i.item_type = 'RM' THEN
+                               WHEN i.item_type IN ('RM','SFG') THEN
                                    (poi.quantity * b.batch_qty /
                                        CASE WHEN b.batch_unit_divisor > 0 THEN b.batch_unit_divisor ELSE 1000 END
                                    ) * (bi.dosage_rate / 100)

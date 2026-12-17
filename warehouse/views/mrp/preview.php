@@ -913,7 +913,8 @@ $qtyMode = ($qtyMode ?? 'standard') === 'custom' ? 'custom' : 'standard';
                         html += '<td><span class="badge bg-light text-dark border">' +
                             escapeHtml(c.category) + '</span></td>';
                         html += '<td>' + escapeHtml(c.phase_code) + '</td>';
-                        html += '<td class="text-end">' + fmtQty(c.dosage_rate) + '</td>';
+                        html += '<td class="text-end">' + fmtQty(c.dosage_rate) +
+                            (['RM','SFG'].indexOf(String(c.category || '').toUpperCase()) !== -1 ? '%' : '') + '</td>';
                         html += '<td class="text-end">' + fmtQty(c.wastage_allowance_pct) + '</td>';
                         html += '<td>' + escapeHtml(c.uom) + '</td>';
                         html += '<td class="text-end">' + fmtQty(c.soh) + '</td>';

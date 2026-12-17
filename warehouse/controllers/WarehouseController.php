@@ -214,8 +214,8 @@ class WarehouseController {
     /**
      * Legacy-aware required quantity for one MRP component row.
      * Legacy: (orderQty / batch_qty) * dosage * wastage
-     * New:    RM → ((orderQty * fill_volume) / divisor) * dosage% * wastage
-     *         PM/SFG → orderQty * dosage * wastage  (direct unit rate, no /100)
+     * New:    RM/SFG → ((orderQty * fill_volume) / divisor) * dosage% * wastage
+     *         PM → orderQty * dosage * wastage  (direct unit rate, no /100)
      */
     private function computeMrpRequiredQty($orderQty, $poi, $comp) {
         $dosage = floatval($comp['dosage_rate'] ?? 0);
@@ -225,12 +225,12 @@ class WarehouseController {
         if (!empty($poi['is_legacy_formula'])) {
             $batchQty = floatval($poi['fill_volume'] ?? $poi['batch_qty'] ?? 1) ?: 1;
             $base = ($orderQty / $batchQty) * $dosage;
-        } elseif ($type === 'RM') {
+        } elseif ($type === 'RM' || $type === 'SFG') {
             $fillVolume = floatval($poi['fill_volume'] ?? $poi['batch_qty'] ?? 0);
             $divisor = floatval($poi['batch_unit_divisor'] ?? 1000) ?: 1000;
             $base = (($orderQty * $fillVolume) / $divisor) * ($dosage / 100);
         } else {
-            // PM/SFG: direct unit dosage per finished item
+            // PM: direct unit dosage per finished item
             $base = $orderQty * $dosage;
         }
 
@@ -261,8 +261,8 @@ class WarehouseController {
 
     /**
      * Item-pool MRP required qty (new Customer+FG+Qty flow).
-     * RM:    (target * fill_volume / divisor) * (dosage/100) * (1 + wastage/100)
-     * PM/SFG: target * dosage * (1 + wastage/100)
+     * RM/SFG: (target * fill_volume / divisor) * (dosage/100) * (1 + wastage/100)
+     * PM: target * dosage * (1 + wastage/100)
      *   — dosage is a direct unit rate per finished item (e.g. 1.0 pc/unit),
      *   NOT a percentage and NOT scaled by fill volume / UOM divisor.
      */
@@ -271,12 +271,12 @@ class WarehouseController {
         $wastage = floatval($comp['wastage_allowance_pct'] ?? 0);
         $type = strtoupper($comp['item_type'] ?? $comp['category'] ?? '');
 
-        if ($type === 'RM') {
+        if ($type === 'RM' || $type === 'SFG') {
             $fillVolume = floatval($bomMeta['fill_volume'] ?? 0);
             $divisor = floatval($bomMeta['batch_unit_divisor'] ?? 1000) ?: 1000;
             $base = (($targetQty * $fillVolume) / $divisor) * ($dosage / 100);
         } else {
-            // PM / SFG / FG: direct unit dosage (e.g. 1 pc label per unit)
+            // PM: direct unit dosage (e.g. 1 pc label per unit)
             $base = $targetQty * $dosage;
         }
 

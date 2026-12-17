@@ -42,9 +42,9 @@
             <?php endif; ?>
         </div>
         <div class="mt-2 text-muted small">
-            RM: (Target &times; Fill Volume &divide; Divisor) &times; (Dosage&thinsp;/&thinsp;100) &times; (1 + Wastage&thinsp;/&thinsp;100)
+            RM/SFG: (Target &times; Fill Volume &divide; Divisor) &times; (Dosage&thinsp;/&thinsp;100) &times; (1 + Wastage&thinsp;/&thinsp;100)
             &nbsp;|&nbsp;
-            PM/SFG: Target &times; Dosage &times; (1 + Wastage&thinsp;/&thinsp;100)
+            PM: Target &times; Dosage &times; (1 + Wastage&thinsp;/&thinsp;100)
         </div>
     </div>
 </div>
@@ -81,7 +81,7 @@
                     <td><code><?= htmlspecialchars($row['item_code']) ?></code></td>
                     <td><?= htmlspecialchars($row['item_description']) ?></td>
                     <td><span class="badge bg-light text-dark border"><?= htmlspecialchars($row['item_type']) ?></span></td>
-                    <td class="text-end"><?= formatNum($row['dosage_rate'], 4) ?></td>
+                    <td class="text-end"><?= formatNum($row['dosage_rate'], 4) ?><?= in_array($row['item_type'], ['RM', 'SFG']) ? '%' : '' ?></td>
                     <td class="text-end"><?= formatNum($row['wastage_allowance_pct']) ?>%</td>
                     <td class="text-end fw-bold"><?= formatNum($row['required_qty'], 4) ?> <?= htmlspecialchars($row['uom']) ?></td>
                 </tr>

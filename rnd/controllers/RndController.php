@@ -423,7 +423,7 @@ class RndController {
 
                     if ($isLegacy) {
                         $base = $dosage * ($targetQty / $fillVolume);
-                    } elseif ($type === 'RM') {
+                    } elseif ($type === 'RM' || $type === 'SFG') {
                         $base = (($targetQty * $fillVolume) / $divisor) * ($dosage / 100);
                     } else {
                         $base = $targetQty * $dosage;

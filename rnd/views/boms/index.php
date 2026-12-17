@@ -162,7 +162,7 @@
                     </div>
 
                     <label class="form-label fw-bold">Components / Ingredients</label>
-                    <small class="d-block text-muted mb-2">RM dosage = % of bulk batch &middot; PM/SFG dosage = qty per unit &middot; Phase codes group ingredients into LMR steps.</small>
+                    <small class="d-block text-muted mb-2">RM/SFG dosage = % of bulk batch &middot; PM dosage = qty per unit &middot; Phase codes group ingredients into LMR steps.</small>
                     <div class="table-responsive">
                         <table class="table table-sm align-middle mb-0" id="componentsTable">
                             <thead class="table-light">
@@ -317,7 +317,7 @@ function emptyComponentRow(row) {
         else el.value = '';
     });
     var dosage = row.querySelector('.dosage-input');
-    if (dosage) dosage.placeholder = 'Qty per unit';
+    if (dosage) dosage.placeholder = '% of bulk batch';
 }
 
 function fillComponentRow(row, comp) {
@@ -490,7 +490,7 @@ function onComponentItemSelect(sel) {
     }
     var dosageInput = sel.closest('tr').querySelector('.dosage-input');
     if (dosageInput) {
-        dosageInput.placeholder = (type === 'RM') ? '% of bulk batch' : 'Qty per unit';
+        dosageInput.placeholder = (type === 'RM' || type === 'SFG') ? '% of bulk batch' : 'Qty per unit';
     }
 }
 
@@ -505,7 +505,7 @@ document.getElementById('addComponentBtn').addEventListener('click', function() 
         else el.value = '';
     });
     var dosageInput = newRow.querySelector('.dosage-input');
-    if (dosageInput) dosageInput.placeholder = 'Qty per unit';
+    if (dosageInput) dosageInput.placeholder = '% of bulk batch';
     tbody.appendChild(newRow);
     var newCompSelect = newRow.querySelector('.component-item-select');
     if (newCompSelect) refreshSearchableDropdown(newCompSelect);

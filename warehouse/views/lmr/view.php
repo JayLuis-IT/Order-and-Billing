@@ -212,7 +212,7 @@
                                 <td><?= htmlspecialchars($c['item_code']) ?></td>
                                 <td><?= htmlspecialchars($c['item_description']) ?></td>
                                 <td><?= htmlspecialchars($c['item_uom'] ?? '-') ?></td>
-                                <td class="text-end"><?= formatQty($c['dosage_rate']) ?><?= ($c['item_type'] ?? '') === 'RM' && empty($item['is_legacy_formula']) ? '%' : '' ?></td>
+                                <td class="text-end"><?= formatQty($c['dosage_rate']) ?><?= in_array(($c['item_type'] ?? ''), ['RM', 'SFG']) && empty($item['is_legacy_formula']) ? '%' : '' ?></td>
                                 <td class="text-end"><?= formatQty($c['wastage_pct'], 2) ?>%</td>
                                 <td class="text-end"><?= formatQty($c['required_qty']) ?></td>
                                 <td class="text-end"><?= formatQty($c['soh']) ?></td>

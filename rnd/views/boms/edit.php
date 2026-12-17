@@ -120,7 +120,7 @@ if (!function_exists('formatBomValue')) {
                             <td><?= htmlspecialchars($bi['rm_name']) ?></td>
                             <td><code><?= htmlspecialchars($bi['rm_code']) ?></code></td>
                             <td><?= htmlspecialchars(($bi['uom'] ?? '') !== '' ? $bi['uom'] : $bi['rm_uom']) ?></td>
-                            <td><?= formatBomValue($bi['dosage_rate']) ?><?= ($bi['item_type'] ?? '') === 'RM' ? '%' : '' ?></td>
+                            <td><?= formatBomValue($bi['dosage_rate']) ?><?= in_array(($bi['item_type'] ?? ''), ['RM', 'SFG']) ? '%' : '' ?></td>
                             <td><?= formatBomValue($bi['wastage_allowance_pct']) ?>%</td>
                             <td>
                                 <button class="btn btn-sm btn-primary edit-bom-item"
@@ -170,7 +170,7 @@ if (!function_exists('formatBomValue')) {
                     <div class="col-md-4">
                         <label class="form-label">Dosage / Qty *</label>
                         <input type="number" step="0.000001" id="add_dosage" class="form-control" value="0" required>
-                        <small class="text-muted">RM: % of bulk batch &middot; PM/SFG: qty per unit</small>
+                        <small class="text-muted">RM/SFG: % of bulk batch &middot; PM: qty per unit</small>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Wastage Allowance %</label>
@@ -236,7 +236,7 @@ if (!function_exists('formatBomValue')) {
                     <div class="col-md-4">
                         <label class="form-label">Dosage / Qty *</label>
                         <input type="number" step="0.000001" id="edit_dosage" class="form-control" required>
-                        <small class="text-muted">RM: % of bulk batch &middot; PM/SFG: qty per unit</small>
+                        <small class="text-muted">RM/SFG: % of bulk batch &middot; PM: qty per unit</small>
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Wastage Allowance %</label>

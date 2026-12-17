@@ -629,7 +629,7 @@ class LmrModel extends BaseModel {
     /**
      * Legacy-aware required quantity for one BOM component.
      * Legacy: (orderQty / batch_qty) * dosage * wastage
-     * New:    RM → ((orderQty * fill_volume) / divisor) * dosage% * wastage
+     * New:    RM/SFG → ((orderQty * fill_volume) / divisor) * dosage% * wastage
      *         others → orderQty * dosage * wastage
      */
     private function computeRequiredQty($orderQty, $bom, $comp) {
@@ -639,7 +639,7 @@ class LmrModel extends BaseModel {
         if (!empty($bom['is_legacy_formula'])) {
             $batchQty = floatval($bom['fill_volume'] ?? $bom['batch_qty'] ?? 1) ?: 1;
             $base = ($orderQty / $batchQty) * $dosage;
-        } elseif (($comp['item_type'] ?? '') === 'RM') {
+        } elseif (in_array(($comp['item_type'] ?? ''), ['RM', 'SFG'])) {
             $fillVolume = floatval($bom['fill_volume'] ?? $bom['batch_qty'] ?? 0);
             $divisor = floatval($bom['batch_unit_divisor'] ?? 1000) ?: 1000;
             $base = (($orderQty * $fillVolume) / $divisor) * ($dosage / 100);
