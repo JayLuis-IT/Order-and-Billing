@@ -5648,11 +5648,14 @@ class WarehouseModel extends BaseModel {
     }
 
     /**
-     * Procurement's Create PO step: the supplier-approved lines of the run
-     * become Active POs ('pending') with the shared dates + PO REF. Groups
-     * (po_group_id, one per supplier) were stamped at Process time, so each
-     * supplier's PO prints/behaves independently. No further approval — the
-     * supplier approval WAS the control gate.
+     * Create-PO conversion: the supplier-approved lines of the run become
+     * Active POs ('pending') with the shared dates + PO REF (+ optional
+     * Deliver Notes appended to the trail). source_ref is stamped from the
+     * row's own mrp_ref so the PO shows on the Purchase Order page like any
+     * other sourced PO. Groups (po_group_id, one per supplier) were stamped
+     * at supplier-assignment time, so each supplier's PO prints/behaves
+     * independently. No further approval — the supplier approval WAS the
+     * control gate.
      * Returns ['moved' => n, 'group_ids' => [...]].
      */
     public function createMrpGroupPo(int $runId, array $header): array {
@@ -5673,12 +5676,17 @@ class WarehouseModel extends BaseModel {
 
             $note = '[PO Created] by Procurement on ' . date('Y-m-d H:i')
                 . (($header['po_ref'] ?? '') !== '' ? ' — PO REF: ' . $header['po_ref'] : '');
+            $notes = trim((string) ($header['remarks'] ?? ''));
+            if ($notes !== '') {
+                $note .= ' — ' . mb_substr($notes, 0, 1000);
+            }
             $upd = $conn->prepare(
                 "UPDATE supplier_orders
                  SET status = 'pending',
                      order_date = :order_date,
                      expected_date = :expected_date,
                      po_ref = :po_ref,
+                     source_ref = COALESCE(source_ref, mrp_ref),
                      remarks = CONCAT(COALESCE(remarks, ''), CASE WHEN COALESCE(remarks, '') = '' THEN '' ELSE ' | ' END, :note),
                      last_update = NOW()
                  WHERE mrp_run_id = :run

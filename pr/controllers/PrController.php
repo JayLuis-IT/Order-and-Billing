@@ -701,16 +701,21 @@ class PrController {
                 $rows = $conn->query(
                     "SELECT run_id, mrp_ref, fg_code
                      FROM mrp_runs
-                     WHERE approval_status = 'approved'
-                       AND EXISTS (SELECT 1 FROM mrp_run_items ri
-                                   JOIN items i ON i.item_id = ri.component_item_id AND i.remove = 0
-                                   WHERE ri.run_id = mrp_runs.run_id
-                                     AND NOT EXISTS (SELECT 1 FROM supplier_orders so
-                                                     WHERE so.remove = 0
-                                                       AND so.status NOT IN ('cancelled','rejected')
-                                                       AND so.item_id = ri.component_item_id
-                                                       AND (so.source_ref = mrp_runs.mrp_ref
-                                                            OR (so.mrp_run_id = mrp_runs.run_id AND so.status <> 'requested'))))
+                     WHERE (approval_status = 'approved'
+                            AND EXISTS (SELECT 1 FROM mrp_run_items ri
+                                        JOIN items i ON i.item_id = ri.component_item_id AND i.remove = 0
+                                        WHERE ri.run_id = mrp_runs.run_id
+                                          AND NOT EXISTS (SELECT 1 FROM supplier_orders so
+                                                          WHERE so.remove = 0
+                                                            AND so.status NOT IN ('cancelled','rejected')
+                                                            AND so.item_id = ri.component_item_id
+                                                            AND (so.source_ref = mrp_runs.mrp_ref
+                                                                 OR (so.mrp_run_id = mrp_runs.run_id AND so.status <> 'requested')))))
+                           -- Requisition runs whose supplier(s) the System Admin
+                           -- approved — these convert into POs from this modal.
+                           OR EXISTS (SELECT 1 FROM supplier_orders so
+                                      WHERE so.mrp_run_id = mrp_runs.run_id
+                                        AND so.status = 'supplier_approved' AND so.remove = 0)
                      ORDER BY run_id DESC"
                 )->fetchAll();
                 $sources = [];
@@ -829,10 +834,42 @@ class PrController {
                 unset($it);
             }
         } else {
-            // MRP run components (System-Admin-approved run) — components
-            // already turned into PO lines (this modal via source_ref, or the
-            // Purchasing PO Process via the run's own line leaving 'requested')
-            // drop out of the list.
+            // Supplier-approved lines first — the normal flow (procurement
+            // assigns the supplier → SysAdmin approves → Create PO here):
+            // each line carries its approved supplier, split qty and price.
+            $apStmt = $conn->prepare(
+                "SELECT so.item_id, so.quantity, so.unit_cost, so.uom,
+                        so.supplier_name,
+                        (SELECT s.supplier_id FROM suppliers s
+                         WHERE s.supplier_name = so.supplier_name AND s.remove = 0
+                         ORDER BY s.supplier_id ASC LIMIT 1) AS supplier_id,
+                        i.item_code, i.item_description
+                 FROM supplier_orders so
+                 JOIN items i ON i.item_id = so.item_id
+                 WHERE so.mrp_run_id = :run_id
+                   AND so.status = 'supplier_approved' AND so.remove = 0
+                 ORDER BY so.supplier_order_id ASC"
+            );
+            $apStmt->execute(['run_id' => $id]);
+            $approvedRows = $apStmt->fetchAll();
+            $items = [];
+            if ($approvedRows) {
+                foreach ($approvedRows as $r) {
+                    $items[] = [
+                        'item_id'    => (int) $r['item_id'],
+                        'code'       => (string) $r['item_code'],
+                        'name'       => (string) $r['item_description'],
+                        'qty'        => (float) $r['quantity'],
+                        'uom'        => (string) ($r['uom'] ?? ''),
+                        'supplier_id'=> $r['supplier_id'] !== null ? (int) $r['supplier_id'] : null,
+                        'supplier'   => (string) $r['supplier_name'],
+                        'price'      => $r['unit_cost'] !== null ? (float) $r['unit_cost'] : null,
+                        'selectable' => true,
+                    ];
+                }
+            } else {
+            // Zero-lacking runs: MRP run components (System-Admin-approved
+            // run) — components already turned into PO lines drop out.
             $stmt = $conn->prepare(
                 "SELECT ri.component_item_id AS item_id, i.item_code, i.item_description,
                         i.item_uom, ri.total_reqt AS qty, i.item_amount AS price
@@ -862,6 +899,7 @@ class PrController {
                     'price'      => $r['price'] !== null ? (float) $r['price'] : null,
                     'selectable' => true,
                 ];
+            }
             }
         }
         echo json_encode(['success' => true, 'items' => $items]);

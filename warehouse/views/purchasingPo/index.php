@@ -955,59 +955,6 @@ function openBatchProcessModal() {
     </div>
 </div>
 
-<!-- MRP Source group: Create PO modal — supplier-approved lines become Active POs -->
-<div class="modal fade" id="mrpGroupCreatePoModal" tabindex="-1">
-    <div class="modal-dialog modal-lg">
-        <form method="POST" action="?controller=warehouse&action=createMrpGroupPo" id="mrpGroupCreatePoForm">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h5 class="modal-title"><i class="bi bi-cart-check me-2"></i>Create PO — <span id="mrpGroupCreateRef" class="text-danger"></span></h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                </div>
-                <div class="modal-body">
-                    <div class="alert alert-info py-2 small">
-                        Every <strong>supplier-approved</strong> line below becomes an Active PO — one PO per supplier, each with its own PO number.
-                        No further approval is needed (the System Admin already approved the supplier).
-                    </div>
-                    <input type="hidden" name="mrp_run_id" id="mrpGroupCreateRunId" value="">
-                    <div class="row mb-3">
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold">Order Date</label>
-                            <input type="date" name="order_date" class="form-control" value="<?= date('Y-m-d') ?>">
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold">Expected Date</label>
-                            <input type="date" name="expected_date" class="form-control">
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label fw-bold">PO REF (whole source)</label>
-                            <input type="text" name="po_ref" class="form-control" placeholder="e.g. PO-2026-001" maxlength="50">
-                        </div>
-                    </div>
-                    <div class="table-responsive">
-                        <table class="table table-sm table-bordered align-middle mb-0">
-                            <thead class="table-light">
-                                <tr class="small text-muted">
-                                    <th>Item</th>
-                                    <th>Supplier</th>
-                                    <th class="text-end">Qty</th>
-                                    <th>UOM</th>
-                                    <th class="text-end">Unit Cost</th>
-                                </tr>
-                            </thead>
-                            <tbody id="mrpGroupCreateBody"></tbody>
-                        </table>
-                    </div>
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                    <button type="submit" class="btn btn-success"><i class="bi bi-check-lg me-1"></i>Create PO</button>
-                </div>
-            </div>
-        </form>
-    </div>
-</div>
-
 <?php
 // ─── Per-MRP-source registry: separator buttons + modal data ───────────────
 // table_enhancer builds the "Source: ..." rows and looks up
@@ -1035,8 +982,12 @@ foreach (($mrpRunLines ?? []) as $runId => $runLines) {
             . '" title="Assign a supplier to every requested line"><i class="bi bi-gear"></i> Process (' . $requestedCount . ')</button>';
     }
     if (empty($isReadOnly) && $supplierApprovedCount > 0) {
-        $btns .= ' <button type="button" class="btn btn-sm btn-success mrp-group-createpo-btn" data-run="' . (int) $runId
-            . '" title="Create the PO from the System-Admin-approved supplier lines"><i class="bi bi-cart-check"></i> Create PO (' . $supplierApprovedCount . ')</button>';
+        // Deep link into the Purchase Order page: the Create PO modal opens
+        // with Source Type = MRP and this run preselected (its supplier-
+        // approved lines load for conversion into Active POs).
+        $btns .= ' <a href="?controller=pr&action=procurement&create_po=1&source_type=mrp&source_id=' . (int) $runId . '"'
+            . ' class="btn btn-sm btn-success" title="Create the PO from the System-Admin-approved supplier lines">'
+            . '<i class="bi bi-cart-check"></i> Create PO (' . $supplierApprovedCount . ')</a>';
     }
     if ($firstLineId > 0) {
         $btns .= ' <a href="?controller=warehouse&action=printPurchasingPo&id=' . $firstLineId
@@ -1198,29 +1149,6 @@ window.WH_PO_CAN_DECIDE = <?= (!empty($isWarehouseApprover) && empty($isReadOnly
                 refreshProcRowActions(l.id);
             });
             new bootstrap.Modal(document.getElementById('mrpGroupProcessModal')).show();
-            return;
-        }
-        var cp = e.target.closest('.mrp-group-createpo-btn');
-        if (cp) {
-            var gc = groupByRun(parseInt(cp.dataset.run, 10));
-            if (!gc) return;
-            var approved = gc.lines.filter(function(l) { return l.status === 'supplier_approved'; });
-            if (!approved.length) {
-                Dlg.alert('No supplier-approved lines on this MRP source yet — the System Admin must approve the supplier(s) first.');
-                return;
-            }
-            document.getElementById('mrpGroupCreateRef').textContent = gc.mrp_ref;
-            document.getElementById('mrpGroupCreateRunId').value = gc.run_id;
-            document.getElementById('mrpGroupCreateBody').innerHTML = approved.map(function(l) {
-                return '<tr>' +
-                    '<td>' + esc(l.desc) + '</td>' +
-                    '<td>' + esc(l.supplier) + '</td>' +
-                    '<td class="text-end">' + Number(l.qty) + '</td>' +
-                    '<td>' + esc(l.uom || '-') + '</td>' +
-                    '<td class="text-end">' + Number(l.cost).toFixed(2) + '</td>' +
-                    '</tr>';
-            }).join('');
-            new bootstrap.Modal(document.getElementById('mrpGroupCreatePoModal')).show();
             return;
         }
     });

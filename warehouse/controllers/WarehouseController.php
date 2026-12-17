@@ -3313,6 +3313,58 @@ class WarehouseController {
                 }
             }
 
+            // MRP conversion: source_ref matches a run whose lines the System
+            // Admin already approved the supplier(s) on — convert those rows
+            // in place (no duplicate lines, no second approval: the supplier
+            // approval was the gate) instead of inserting fresh PO lines.
+            if ($sourceRef !== '') {
+                $conn = \App\Core\BaseModel::getConnection();
+                $mrpStmt = $conn->prepare("SELECT run_id FROM mrp_runs WHERE mrp_ref = :ref LIMIT 1");
+                $mrpStmt->execute(['ref' => $sourceRef]);
+                $mrpRunId = (int) $mrpStmt->fetchColumn();
+                if ($mrpRunId > 0) {
+                    $apStmt = $conn->prepare(
+                        "SELECT COUNT(*) FROM supplier_orders
+                         WHERE mrp_run_id = :run AND status = 'supplier_approved' AND `remove` = 0"
+                    );
+                    $apStmt->execute(['run' => $mrpRunId]);
+                    if ((int) $apStmt->fetchColumn() > 0) {
+                        $result = $this->warehouseModel->createMrpGroupPo($mrpRunId, [
+                            'order_date' => $_POST['order_date'] ?: null,
+                            'expected_date' => $_POST['expected_date'] ?: null,
+                            'po_ref' => trim($_POST['po_ref'] ?? '') ?: null,
+                            'remarks' => trim($_POST['remarks'] ?? '') ?: null,
+                        ]);
+                        $moved = (int) $result['moved'];
+                        $groupIds = array_map('intval', (array) $result['group_ids']);
+                        $audit = 'PO created from MRP source - ' . $sourceRef . ' - ' . count($groupIds)
+                            . ' supplier PO group(s) (#' . implode(', #', $groupIds) . '), ' . $moved
+                            . ' line(s) now Active (pending) for Receiving.';
+                        $_SESSION['success'] = $moved . ' line(s) of ' . $sourceRef . ' turned into '
+                            . count($groupIds) . ' Active PO(s) — awaiting Receiving.';
+                        AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
+                            ['status' => 'supplier_approved'],
+                            ['status' => 'pending', 'mrp_run_id' => $mrpRunId, 'group_ids' => $groupIds],
+                            'mrp_run', $mrpRunId);
+                        try {
+                            NotificationHelper::create('po', 'MRP PO Created — Active',
+                                $sourceRef . ' — ' . $moved . ' line(s) activated as ' . count($groupIds)
+                                . ' PO group(s); ready for Receiving.',
+                                'warehouse', '?controller=pr&action=procurement', $_SESSION['user_id'] ?? null);
+                        } catch (\Exception $e) {
+                            error_log('mrp conversion notification error: ' . $e->getMessage());
+                        }
+                        if (!empty($_POST['open_print']) && !empty($result['po_group_id'])) {
+                            $printUrl = '?controller=warehouse&action=printPoForm&id=' . (int) $result['po_group_id'];
+                        } else {
+                            $printUrl = '?controller=pr&action=procurement';
+                        }
+                        header('Location: ' . $printUrl);
+                        exit;
+                    }
+                }
+            }
+
             $result = $this->warehouseModel->createManualPoGroup([
                 'order_date' => $_POST['order_date'] ?: null,
                 'expected_date' => $_POST['expected_date'] ?: null,
@@ -3638,54 +3690,6 @@ class WarehouseController {
             $_SESSION['error'] = $e->getMessage();
         }
         header('Location: ?controller=warehouse&action=purchasingPo&tab=approval');
-        exit;
-    }
-
-    /**
-     * Flow step "procurement creates the PO": the System-Admin-approved
-     * supplier lines of the run become Active POs ('pending') with the shared
-     * dates + PO REF. No further approval — the supplier approval was the
-     * control gate. One PO group (own number/print) per supplier.
-     */
-    public function createMrpGroupPo() {
-        $this->enforceReadOnlyPurchasingPo();
-        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-            header('Location: ?controller=warehouse&action=purchasingPo');
-            exit;
-        }
-        try {
-            $runId = intval($_POST['mrp_run_id'] ?? 0);
-            if ($runId <= 0) throw new \RuntimeException('Invalid MRP run.');
-
-            $result = $this->warehouseModel->createMrpGroupPo($runId, [
-                'order_date' => ($_POST['order_date'] ?? '') ?: null,
-                'expected_date' => ($_POST['expected_date'] ?? '') ?: null,
-                'po_ref' => trim($_POST['po_ref'] ?? '') ?: null,
-            ]);
-            $moved = (int) $result['moved'];
-            $groupIds = array_map('intval', (array) $result['group_ids']);
-
-            $audit = 'PO created from MRP source - run #' . $runId . ' - ' . count($groupIds)
-                . ' supplier PO group(s) (#' . implode(', #', $groupIds) . '), ' . $moved
-                . ' line(s) now Active (pending) for Receiving.';
-            $_SESSION['success'] = $moved . ' line(s) of MRP run #' . $runId . ' turned into '
-                . count($groupIds) . ' Active PO(s) (groups #' . implode(', #', $groupIds) . ') — awaiting Receiving.';
-            AuditModel::log($_SESSION['user_id'], 'CREATE', 'warehouse', $audit,
-                ['status' => 'supplier_approved'],
-                ['status' => 'pending', 'mrp_run_id' => $runId, 'group_ids' => $groupIds],
-                'mrp_run', $runId);
-            try {
-                NotificationHelper::create('po', 'MRP PO Created — Active',
-                    'MRP run #' . $runId . ' — ' . $moved . ' line(s) activated as '
-                    . count($groupIds) . ' PO group(s); ready for Receiving.',
-                    'warehouse', '?controller=warehouse&action=purchasingPo&tab=active', $_SESSION['user_id'] ?? null);
-            } catch (\Exception $e) {
-                error_log('createMrpGroupPo notification error: ' . $e->getMessage());
-            }
-        } catch (\Exception $e) {
-            $_SESSION['error'] = $e->getMessage();
-        }
-        header('Location: ?controller=warehouse&action=purchasingPo&tab=requested');
         exit;
     }
 
